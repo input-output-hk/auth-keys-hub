@@ -280,12 +280,12 @@
               moduleEvalCheck {
                 inherit eval;
                 name = "auth-keys-hub-module-eval-nixos";
-                expectFlags = ["--dir=/var/lib/auth-keys-hub" "--github-users=alice"];
+                expectFlags = ["--dir=/var/lib/auth-keys-hub" "--github-users=alice" "--ssh-keygen=${eval.config.programs.ssh.package}/bin/ssh-keygen"];
               };
 
             module-eval-darwin = moduleEvalCheck {
               name = "auth-keys-hub-module-eval-darwin";
-              expectFlags = ["--dir=/Library/Security/auth-keys-hub" "--github-users=alice"];
+              expectFlags = ["--dir=/Library/Security/auth-keys-hub" "--github-users=alice" "--ssh-keygen=/usr/bin/ssh-keygen"];
               eval = inputs.nix-darwin.lib.darwinSystem {
                 system = "aarch64-darwin";
                 modules = [
@@ -366,7 +366,7 @@
                 '';
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            # NixOS integration test with mock GitHub/GitLab servers
+            # The NixOS VM test requires a Linux builder.
             nixos-integration = import ./nixosTests/auth-keys-hub.nix {
               inherit pkgs renderTestCliFlags;
               inherit (config.packages) auth-keys-hub;
@@ -673,7 +673,6 @@
               readOnly = true;
               description = "Command line arguments derived from the options above.";
               default = renderCliFlags {
-                omit = ["ssh-keygen"];
                 inherit lib cfg;
                 sshKeygen =
                   if pkgs.stdenv.hostPlatform.isMacOS

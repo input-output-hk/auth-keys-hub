@@ -4,10 +4,11 @@
   nixosModule,
   renderTestCliFlags,
 }: let
-  cliFlags = pkgs.lib.escapeShellArgs (renderTestCliFlags {
+  upstreamHosts = {
     github.host = "http://github";
     gitlab.host = "http://gitlab";
-  } ["ssh-keygen"]);
+  };
+  cliFlags = pkgs.lib.escapeShellArgs (renderTestCliFlags upstreamHosts []);
   # Shared test fixture; its version is fixed and decoupled from the app.
   mockServer = pkgs.crystal.buildCrystalPackage {
     pname = "mock-server";
@@ -17,76 +18,36 @@
     doInstallCheck = false;
     crystalBinaries.mock-server.src = "mock-server.cr";
   };
+  mockNode = provider: {
+    networking.firewall.allowedTCPPorts = [80];
+    systemd.services."mock-${provider}" = {
+      wantedBy = ["multi-user.target"];
+      after = ["network.target"];
+      serviceConfig.ExecStart = "${mockServer}/bin/mock-server 80 ${./mock-responses}";
+    };
+  };
 in
   pkgs.testers.runNixOSTest {
     name = "auth-keys-hub-integration";
 
     nodes = {
-      # Mock GitHub server
-      github = {
-        config,
-        pkgs,
-        ...
-      }: let
-        mockResponses = pkgs.runCommand "mock-responses" {} ''
-          mkdir -p $out/github $out/gitlab
-          cp ${./mock-responses/github/alice.keys} $out/github/alice.keys
-          cp ${./mock-responses/github/bob.keys} $out/github/bob.keys
-          cp ${./mock-responses/github/teams-page1.json} $out/github/teams-page1.json
-          cp ${./mock-responses/gitlab/charlie-keys.json} $out/gitlab/charlie-keys.json
-          cp ${./mock-responses/gitlab/dave-keys.json} $out/gitlab/dave-keys.json
-          cp ${./mock-responses/gitlab/expired-keys.json} $out/gitlab/expired-keys.json
-          cp ${./mock-responses/gitlab/group-page1.json} $out/gitlab/group-page1.json
-        '';
-      in {
-        networking.firewall.allowedTCPPorts = [80];
-
-        systemd.services.mock-github = {
-          wantedBy = ["multi-user.target"];
-          after = ["network.target"];
-          serviceConfig = {
-            ExecStart = "${mockServer}/bin/mock-server 80 ${mockResponses}";
-          };
-        };
-      };
-
-      # Mock GitLab server
-      gitlab = {
-        config,
-        pkgs,
-        ...
-      }: let
-        mockResponses = pkgs.runCommand "mock-responses" {} ''
-          mkdir -p $out/github $out/gitlab
-          cp ${./mock-responses/gitlab/charlie-keys.json} $out/gitlab/charlie-keys.json
-          cp ${./mock-responses/gitlab/dave-keys.json} $out/gitlab/dave-keys.json
-          cp ${./mock-responses/gitlab/expired-keys.json} $out/gitlab/expired-keys.json
-          cp ${./mock-responses/gitlab/group-page1.json} $out/gitlab/group-page1.json
-        '';
-      in {
-        networking.firewall.allowedTCPPorts = [80];
-
-        systemd.services.mock-gitlab = {
-          wantedBy = ["multi-user.target"];
-          after = ["network.target"];
-          serviceConfig = {
-            ExecStart = "${mockServer}/bin/mock-server 80 ${mockResponses}";
-          };
-        };
-      };
+      github = mockNode "github";
+      gitlab = mockNode "gitlab";
 
       # SSH server with auth-keys-hub
-      sshserver = {
-        config,
-        pkgs,
-        ...
-      }: {
+      sshserver = {nodes, ...}: {
         imports = [nixosModule];
 
         networking.firewall.enable = false;
 
-        # Make the auth-keys-hub binary available for direct invocation in tests
-        environment.systemPackages = [auth-keys-hub];
+        # Host aliases for failure-mode mock server routing.
+        # These all point to the github mock server; the mock server uses the
+        # Host header to determine which failure mode to activate.
+        # `break-testteam-github` fails only paths mentioning "testteam", so the
+        # team roster 503s while the per-user .keys endpoints keep working.
+        networking.extraHosts = ''
+          ${nodes.github.networking.primaryIPAddress} fail-once-github rate-limited-github fail-always-github break-bob-github break-testteam-github
+        '';
 
         # Create test token files
         environment.etc = {
@@ -94,22 +55,30 @@ in
           "auth-keys-hub/gitlab-token".text = "glpat_test_token_mock";
         };
 
+        # No `package` override: the module's own default has to resolve here,
+        # otherwise a broken default stays invisible behind the test.
         programs.auth-keys-hub = {
           enable = true;
-          acknowledgeLockoutRisk = true;
+
+          # Declaring a static key here would let the test users authenticate
+          # without auth-keys-hub, which would make several subtests below pass
+          # for the wrong reason. auth-keys-hub has to be the only way in, and a
+          # test VM has console access, so the acknowledgement is honest.
+          breakGlass.acknowledgeLockoutRisk = true;
+
           ttl = "10s";
           dataDir = "/var/lib/auth-keys-hub";
 
           github = {
-            host = "http://github";
+            inherit (upstreamHosts.github) host;
             users = ["alice" "bob"];
             teams = ["testorg/testteam"];
             tokenFile = "/etc/auth-keys-hub/github-token";
           };
 
           gitlab = {
-            host = "http://gitlab";
-            users = ["charlie" "dave" "expired"];
+            inherit (upstreamHosts.gitlab) host;
+            users = ["charlie" "expired"];
             groups = ["testgroup"];
             tokenFile = "/etc/auth-keys-hub/gitlab-token";
           };
@@ -146,12 +115,10 @@ in
       };
 
       # SSH client
-      client = {
-        config,
-        pkgs,
-        ...
-      }: {
+      client = {pkgs, ...}: {
         environment.systemPackages = [pkgs.openssh];
+        # The VM test driver uses the client console to run commands.
+        programs.ssh.extraConfig = "StdinNull yes";
 
         # Install SSH keys
         environment.etc = {
@@ -185,6 +152,8 @@ in
     };
 
     testScript = ''
+      from datetime import timedelta
+
       start_all()
 
       cli = ${builtins.toJSON "${pkgs.lib.getExe auth-keys-hub} ${cliFlags}"}
@@ -196,9 +165,9 @@ in
         gitlab.wait_for_unit("mock-gitlab")
         gitlab.wait_for_open_port(80)
         sshserver.wait_for_unit("sshd")
-        sshserver.wait_for_open_port(22)
+        client.wait_for_open_port(22, "sshserver")
 
-      with subtest("github user auth (no token)"):
+      with subtest("github user auth"):
         # Alice should be able to authenticate using keys from GitHub
         client.succeed(
           "ssh -v -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
@@ -218,26 +187,26 @@ in
         # Team members (alice and bob) should be in the authorized_keys
         sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys")
         sshserver.succeed("grep -q ' bob$' /var/lib/auth-keys-hub/authorized_keys")
+        # carol is only a team member, so her key proves the team was resolved
+        # through the /api/v3 endpoint the mock insists on
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys")
 
-      with subtest("gitlab user auth (no token)"):
+      with subtest("gitlab user auth"):
         # Charlie should be able to authenticate using keys from GitLab
         client.succeed(
           "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
           "-i /etc/ssh-keys/charlie charlie@sshserver true"
         )
 
-      with subtest("gitlab user dave auth"):
-        # Dave should also be able to authenticate
+      with subtest("gitlab group-only user dave authenticates"):
         client.succeed(
           "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
           "-i /etc/ssh-keys/dave dave@sshserver true"
         )
 
       with subtest("gitlab group auth (with token)"):
-        # Force refresh to get latest group members
         sshserver.succeed("sudo -u auth-keys-hub /etc/ssh/auth-keys-hub --force")
-        # Group members (charlie and dave) should be in authorized_keys
-        sshserver.succeed("grep -q ' charlie$' /var/lib/auth-keys-hub/authorized_keys")
+        # Dave is available only through the roster.
         sshserver.succeed("grep -q ' dave$' /var/lib/auth-keys-hub/authorized_keys")
 
       with subtest("expired gitlab keys filtered"):
@@ -251,53 +220,67 @@ in
           "-i /etc/ssh-keys/expired expired@sshserver true"
         )
 
+      with subtest("sshd distinguishes an empty cache from no readable cache"):
+        cache = "/var/lib/auth-keys-hub/authorized_keys_expired"
+        marker = "/var/lib/auth-keys-hub/.authorized_keys_expired.failed"
+        sshserver.succeed(
+          f"{run_hub} "
+          "--gitlab-users expired --user expired --force"
+        )
+        sshserver.succeed(f"test -f {cache} && test ! -s {cache}")
+        attempt = (
+          "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
+          "-o UserKnownHostsFile=/dev/null -i /etc/ssh-keys/expired expired@sshserver true"
+        )
+        command_failed = (
+          "journalctl -u sshd --no-pager -o cat | "
+          "grep -E 'AuthorizedKeysCommand .*expired.*failed, status 1'"
+        )
+        client.fail(attempt)
+        sshserver.fail(command_failed)
+
+        sshserver.succeed(f"chmod 000 {cache} && sudo -u auth-keys-hub touch {marker}")
+        client.fail(attempt)
+        sshserver.wait_until_succeeds(command_failed)
+
+        fallback = "test-fallback-key"
+        output = sshserver.succeed(
+          f"{run_hub} "
+          f"--user expired --fallback {fallback}"
+        )
+        assert output == fallback + "\n", repr(output)
+        sshserver.succeed(f"rm {cache} {marker}")
+
       with subtest("cache survives API outage"):
-        # Stop mock servers
-        github.systemctl("stop", "mock-github")
-        gitlab.systemctl("stop", "mock-gitlab")
+        github.succeed("systemctl stop mock-github.service")
+        gitlab.succeed("systemctl stop mock-gitlab.service")
 
         # Authentication should still work with cached keys
         client.succeed(
-          "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+          "timeout 20s ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
           "-i /etc/ssh-keys/alice alice@sshserver true"
         )
 
       with subtest("TTL expiration and recovery"):
-        # Restart the servers that were stopped in the previous test
-        github.systemctl("start", "mock-github")
-        gitlab.systemctl("start", "mock-gitlab")
+        github.succeed("systemctl start mock-github.service")
+        gitlab.succeed("systemctl start mock-gitlab.service")
         github.wait_for_open_port(80)
         gitlab.wait_for_open_port(80)
 
-        # Wait a moment for services to stabilize
-        client.sleep(2)
-
-        # Delete the cache to force a fresh fetch
-        sshserver.succeed("rm -f /var/lib/auth-keys-hub/authorized_keys*")
-
-        # Authentication should work and fetch keys from the restarted servers
+        sshserver.succeed("rm -f /var/lib/auth-keys-hub/.authorized_keys_alice.failed")
+        sshserver.succeed("touch -d '1 minute ago' /var/lib/auth-keys-hub/authorized_keys_alice")
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
         client.succeed(
-          "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+          "timeout 20s ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
           "-i /etc/ssh-keys/alice alice@sshserver true"
         )
+        sshserver.succeed("grep -q 'Refreshing .*authorized_keys_alice for ' /var/lib/auth-keys-hub/log")
 
-        # Verify keys were fetched from the servers (not from cache)
-        sshserver.succeed("grep -q 'Performing request' /var/lib/auth-keys-hub/log")
-
-        # Recreate consolidated cache file for subsequent tests
-        sshserver.succeed("sudo -u auth-keys-hub /etc/ssh/auth-keys-hub")
-
-      with subtest("verify logs"):
-        # Check that auth-keys-hub logged operations
-        sshserver.succeed("test -f /var/lib/auth-keys-hub/log")
-        sshserver.succeed("grep -q 'Updating' /var/lib/auth-keys-hub/log")
-
-      with subtest("per-user cache files"):
-        # Clean up per-user cache files but keep the consolidated file
+      with subtest("cache files per login name"):
+        # Clear the cache for each login name and keep the consolidated cache.
         sshserver.succeed("rm -f /var/lib/auth-keys-hub/authorized_keys_*")
 
-        # Call auth-keys-hub for alice - should contain all configured users' keys
-        # (since no constraints are configured, all users can log in as any Unix user)
+        # All configured keys can authenticate as login name alice.
         sshserver.succeed("sudo -u auth-keys-hub /etc/ssh/auth-keys-hub --user alice")
         # Verify alice-specific cache file exists
         sshserver.succeed("test -f /var/lib/auth-keys-hub/authorized_keys_alice")
@@ -318,18 +301,164 @@ in
         # Verify the original consolidated file still exists from previous tests
         sshserver.succeed("test -f /var/lib/auth-keys-hub/authorized_keys")
 
-      with subtest("per-user cache files with constraints"):
-        # Test that constraints properly restrict which users' keys appear in cache files
+      with subtest("cache files with login name restrictions"):
+        # Only keys allowed for a login name belong in its cache.
         sshserver.succeed("rm -f /var/lib/auth-keys-hub/authorized_keys_*")
 
-        # Call the binary directly (not the wrapper) with constraints: only alice:constrained should match --user constrained
-        sshserver.succeed("sudo -u auth-keys-hub auth-keys-hub --github-users alice:constrained,bob:otherlimit --github-host http://github --dir /var/lib/auth-keys-hub --user constrained --force")
+        # The entry alice:constrained matches the requested login name.
+        sshserver.succeed(f"{run_hub} --github-users alice:constrained,bob:otherlimit --user constrained --force")
         # Verify constrained-specific cache file exists
         sshserver.succeed("test -f /var/lib/auth-keys-hub/authorized_keys_constrained")
         # Verify alice's keys are in the constrained cache file (alice:constrained matches)
         sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_constrained")
         # Verify bob's keys are NOT in the constrained cache file (bob:otherlimit doesn't match)
         sshserver.fail("grep -q ' bob$' /var/lib/auth-keys-hub/authorized_keys_constrained")
+
+      with subtest("retry on transient 5xx"):
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+        sshserver.fail("test -e /var/lib/auth-keys-hub/authorized_keys_retry-5xx")
+        sshserver.succeed(f"{run_hub} --github-users alice --github-host http://fail-once-github --user retry-5xx --max-attempts 2 --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_retry-5xx")
+        sshserver.succeed("grep -q 'Server error 503' /var/lib/auth-keys-hub/log")
+        sshserver.fail("test -e /var/lib/auth-keys-hub/.authorized_keys_retry-5xx.failed")
+
+      with subtest("rate limit 429 falls back to cache"):
+        # Pre-populate cache with a successful fetch
+        sshserver.succeed(f"{run_hub} --github-users alice --user ratelimit-test --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_ratelimit-test")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        # Fetch via rate-limited host -- always returns 429
+        sshserver.succeed(f"{run_hub} --github-users alice --github-host http://rate-limited-github --user ratelimit-test --ttl 0s")
+        # Cached keys should still be served (not overwritten with empty)
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_ratelimit-test")
+        sshserver.succeed("grep -q 'Rate limited' /var/lib/auth-keys-hub/log")
+
+      with subtest("all retries exhausted falls back to cache"):
+        # Pre-populate cache with a successful fetch
+        sshserver.succeed(f"{run_hub} --github-users alice --user exhaust-test --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_exhaust-test")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        # Fetch via fail-always host -- always returns 503, all retries should fail
+        sshserver.succeed(f"{run_hub} --github-users alice --github-host http://fail-always-github --user exhaust-test --max-attempts 2 --ttl 0s")
+        # Cached keys should still be served after retry exhaustion
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_exhaust-test")
+        sshserver.succeed("grep -q 'All 2 attempts exhausted' /var/lib/auth-keys-hub/log")
+
+      with subtest("partial failure keeps cached keys"):
+        # Pre-populate cache with both users
+        sshserver.succeed(f"{run_hub} --github-users alice,bob --user partial-test --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_partial-test")
+        sshserver.succeed("grep -q ' bob$' /var/lib/auth-keys-hub/authorized_keys_partial-test")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        # Only bob's request fails now; alice still resolves. The cache must be
+        # kept intact instead of being shrunk to alice's keys alone.
+        sshserver.succeed(f"{run_hub} --github-users alice,bob --github-host http://break-bob-github --user partial-test --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_partial-test")
+        sshserver.succeed("grep -q ' bob$' /var/lib/auth-keys-hub/authorized_keys_partial-test")
+        sshserver.succeed("grep -q 'keeping cached' /var/lib/auth-keys-hub/log")
+
+      with subtest("roster failure keeps cached keys"):
+        # An incomplete refresh preserves Carol's key, which comes only from the roster.
+        base = (
+          f"{run_hub} "
+          "--github-users alice --github-teams testorg/testteam "
+          "--github-token-file /etc/auth-keys-hub/github-token "
+          "--user roster-test --force"
+        )
+        sshserver.succeed(f"{base} --github-host http://github")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_roster-test")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_roster-test")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        sshserver.succeed(f"{base} --github-host http://break-testteam-github")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_roster-test")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_roster-test")
+        sshserver.succeed("grep -q 'refresh incomplete' /var/lib/auth-keys-hub/log")
+        sshserver.succeed("grep -q 'keeping cached' /var/lib/auth-keys-hub/log")
+
+      with subtest("roster failure does not delete the cache when only teams are configured"):
+        base = (
+          f"{run_hub} "
+          "--github-teams testorg/testteam "
+          "--github-token-file /etc/auth-keys-hub/github-token "
+          "--user roster-only --force"
+        )
+        sshserver.succeed(f"{base} --github-host http://github")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_roster-only")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        sshserver.succeed(f"{base} --github-host http://break-testteam-github")
+        sshserver.succeed("test -f /var/lib/auth-keys-hub/authorized_keys_roster-only")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_roster-only")
+        sshserver.succeed("grep -q 'refresh incomplete' /var/lib/auth-keys-hub/log")
+
+      with subtest("unreadable token file keeps the cache and says so in the log"):
+        base = (
+          f"{run_hub} "
+          "--github-host http://github "
+          "--github-users alice --github-teams testorg/testteam "
+          "--user token-test"
+        )
+        sshserver.succeed(f"{base} --github-token-file /etc/auth-keys-hub/github-token --force")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_token-test")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_token-test")
+
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+
+        # The path a sops-nix or agenix secret would occupy before it is
+        # provisioned, which is the trigger this guards against.
+        missing = "/run/secrets/auth-keys-hub/github-token"
+
+        sshserver.succeed(f"{base} --github-token-file {missing} --ttl 0s")
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_token-test")
+        sshserver.succeed("grep -q ' carol$' /var/lib/auth-keys-hub/authorized_keys_token-test")
+        sshserver.succeed("grep -q 'refresh incomplete' /var/lib/auth-keys-hub/log")
+        sshserver.succeed("grep -q 'keeping cached' /var/lib/auth-keys-hub/log")
+        # The failure has to be remembered, or every connection retries it
+        sshserver.succeed("test -f /var/lib/auth-keys-hub/.authorized_keys_token-test.failed")
+
+        # Check the token error itself reached the file log.
+        sshserver.succeed(f"grep -q 'reading file {missing}' /var/lib/auth-keys-hub/log")
+
+      with subtest("a token this login never needed does not fail its refresh"):
+        # The roster applies to deploy, so constrained-token needs no token.
+        sshserver.succeed(
+          f"{run_hub} "
+          "--github-host http://github "
+          "--github-users alice --github-teams testorg/testteam:deploy "
+          "--github-token-file /run/secrets/auth-keys-hub/github-token "
+          "--user constrained-token --force"
+        )
+        sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_constrained-token")
+        sshserver.fail("test -f /var/lib/auth-keys-hub/.authorized_keys_constrained-token.failed")
+
+      with subtest("log file is rotated at the size limit"):
+        sshserver.succeed("rm -f /var/lib/auth-keys-hub/log.1")
+        # Grow the log past the limit used below
+        sshserver.succeed("sudo -u auth-keys-hub sh -c 'yes auth-keys-hub-log-filler | head -c 4096 >> /var/lib/auth-keys-hub/log'")
+
+        sshserver.succeed(f"{run_hub} --github-users alice --user rotate-test --log-max-bytes 2048 --force")
+
+        # The old contents moved aside and the fresh log starts small
+        sshserver.succeed("grep -q 'auth-keys-hub-log-filler' /var/lib/auth-keys-hub/log.1")
+        sshserver.fail("grep -q 'auth-keys-hub-log-filler' /var/lib/auth-keys-hub/log")
+        sshserver.succeed("test $(stat -c %s /var/lib/auth-keys-hub/log) -lt 2048")
+
+      with subtest("invalid login name is rejected"):
+        sshserver.succeed("ls -A1 /var/lib/auth-keys-hub > /tmp/akh-files-before")
+        sshserver.fail(f"{run_hub} --github-users alice --user ../escape 2>/tmp/akh-invalid-login")
+        rejected = "grep -F -- '--user expects a login name' "
+        sshserver.succeed(rejected + "/tmp/akh-invalid-login")
+        sshserver.succeed(rejected + "/var/lib/auth-keys-hub/log")
+        sshserver.succeed("ls -A1 /var/lib/auth-keys-hub | diff -u /tmp/akh-files-before -")
 
       with subtest("the cache owner must be root or the command user"):
         cache = "/var/lib/auth-keys-hub/authorized_keys_owner-check"
@@ -352,5 +481,33 @@ in
           "/fsync\\(.*<\\/var\\/lib\\/auth-keys-hub>.*= 0/ {directory = NR} "
           f"END {{exit !(temp && temp < published && published < directory)}}' {trace}"
         )
+
+      with subtest("concurrent invocations share one refresh"):
+        sshserver.succeed("truncate -s 0 /var/lib/auth-keys-hub/log")
+        refresh_lines = "grep -c 'Refreshing .*authorized_keys_concurrent for ' /var/lib/auth-keys-hub/log"
+        command = f"{cli} --github-users alice,bob --user concurrent --debug"
+        github.succeed("systemctl kill --signal=STOP mock-github.service")
+        try:
+          sshserver.succeed(
+            "systemd-run --unit=concurrent-refresh --no-block --uid=auth-keys-hub "
+            "--property=Type=oneshot --remain-after-exit sh -c '"
+            f"{command} & first=$!; {command} & second=$!; "
+            'wait "$first"; first_status=$?; wait "$second" && test "$first_status" -eq 0'
+            "'"
+          )
+          sshserver.wait_until_succeeds(
+            "grep -q 'Waiting for refresh lock .*authorized_keys_concurrent' /var/lib/auth-keys-hub/log "
+            f"|| test $({refresh_lines}) -eq 2",
+            timeout=10,
+          )
+        finally:
+          github.succeed("systemctl kill --signal=CONT mock-github.service")
+        sshserver.wait_for_unit("concurrent-refresh.service")
+
+        sshserver.succeed(f"test $({refresh_lines}) -eq 1")
+        cache = "/var/lib/auth-keys-hub/authorized_keys_concurrent"
+        sshserver.succeed(f"grep -q ' alice$' {cache} && grep -q ' bob$' {cache}")
+        sshserver.succeed(f"test $(wc -l < {cache}) -eq 2")
+        sshserver.succeed("test ! -e /var/lib/auth-keys-hub/.authorized_keys_concurrent.tmp")
     '';
   }

@@ -1,4 +1,5 @@
 [
   {"login": "alice"},
-  {"login": "bob"}
+  {"login": "bob"},
+  {"login": "carol"}
 ]

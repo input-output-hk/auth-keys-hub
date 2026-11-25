@@ -1,6 +1,7 @@
 require "http/client"
 require "json"
 require "log"
+require "string_scanner"
 require "uri"
 require "time"
 
@@ -35,16 +36,18 @@ struct AuthKeysHub
   struct GitlabUserKey
     include JSON::Serializable
 
-    property title : String
     property key : String
-    property usage_type : String
     property expires_at : Time?
+    property usage_type : String = "auth"
 
     def viable?
-      if expires_at = self.expires_at
-        expires_at > Time.utc
+      case usage_type
+      when "signing"
+        false
+      when "auth", "auth_and_signing"
+        (expires_at = self.expires_at).nil? || expires_at > Time.utc
       else
-        true
+        raise FetchError.new("invalid GitLab SSH key usage_type #{usage_type.inspect}")
       end
     end
   end
@@ -54,7 +57,8 @@ struct AuthKeysHub
     GitLab
   end
 
-  record UpstreamUser, provider : Provider, name : String
+  record UpstreamUser, provider : Provider, name : String, gitlab_id : Int64? = nil
+  private alias GitLabAccount = NamedTuple(username: String, id: Int64, state: String)
 
   property fallback_key : String?
   getter login_name : String?
@@ -89,6 +93,7 @@ struct AuthKeysHub
   def initialize(
     *,
     @dir,
+    @ssh_keygen : String,
     @github_host,
     @gitlab_host,
     @ttl,
@@ -97,6 +102,9 @@ struct AuthKeysHub
     @max_attempts,
     @log_max_bytes,
   )
+    unless Path.new(@ssh_keygen).absolute?
+      raise ArgumentError.new("--ssh-keygen expects an absolute path, got #{@ssh_keygen.inspect}")
+    end
   end
 
   def login_name=(value : String?)
@@ -118,7 +126,7 @@ struct AuthKeysHub
     if host == "github.com"
       URI.new(base_uri.scheme, "api.github.com", base_uri.port, path, query)
     else
-      URI.new(base_uri.scheme, host, base_uri.port, path, query)
+      URI.new(base_uri.scheme, host, base_uri.port, "/api/v3#{path}", query)
     end
   end
 
@@ -128,6 +136,60 @@ struct AuthKeysHub
     client.read_timeout = timeout
     client.write_timeout = timeout
     client
+  end
+
+  def request_with_retry(client : HTTP::Client, path : String, headers : HTTP::Headers? = nil, *, allow_not_found = false) : HTTP::Client::Response?
+    # Crystal removes Content-Length when it decompresses a response.
+    headers = headers.try(&.dup) || HTTP::Headers.new
+    headers["Accept-Encoding"] = "identity"
+
+    max_attempts.times do |attempt|
+      response, body = client.get(path, headers: headers) do |response|
+        body_io = response.body_io?
+        response.consume_body_io
+        {response, body_io}
+      end
+
+      if response.status.ok? || (allow_not_found && response.status.not_found?)
+        if body.is_a?(HTTP::FixedLengthContent) && body.read_remaining > 0
+          Log.warn { "Truncated response on #{path}: missing #{body.read_remaining} bytes, attempt #{attempt + 1}/#{max_attempts}" }
+          client.close
+          next
+        end
+        if (encoding = response.headers["Content-Encoding"]?) && encoding.downcase != "identity"
+          Log.warn { "Unexpected Content-Encoding #{encoding.inspect} on #{path}" }
+          return nil
+        end
+        return response
+      end
+
+      case response.status.code
+      when 403, 429
+        # Rate limits end the request. An incomplete refresh starts cooldown
+        # from the marker's mtime, independently of response headers.
+        if response.status.code == 429 || response.headers["x-ratelimit-remaining"]? == "0"
+          Log.warn { "Rate limited on #{path}" }
+        else
+          Log.warn { "Request to #{path} failed: #{response.status}" }
+        end
+        return nil
+      when 500..599
+        Log.warn { "Server error #{response.status.code} on #{path}, attempt #{attempt + 1}/#{max_attempts}" }
+      else
+        Log.warn { "Request to #{path} failed: #{response.status}" }
+        return nil
+      end
+    rescue ex : IO::Error | OpenSSL::SSL::Error
+      Log.warn { "#{ex.class} on #{path}, attempt #{attempt + 1}/#{max_attempts}" }
+      begin
+        client.close
+      rescue close_error : OpenSSL::SSL::Error
+        Log.warn { "Could not close the connection for #{path}: #{close_error.message}" }
+      end
+    end
+
+    Log.error { "All #{max_attempts} attempts exhausted for #{path}" }
+    nil
   end
 
   def file
@@ -320,6 +382,10 @@ struct AuthKeysHub
     false
   end
 
+  private GITLAB_NAMESPACE_RULES   = {{ read_file("#{__DIR__}/gitlab-namespace.rules").lines }}
+  private GITLAB_NAMESPACE_SEGMENT = Regex.new("\\A(?:#{GITLAB_NAMESPACE_RULES.first})\\z")
+  private GITLAB_EXCLUDED_SUFFIXES = GITLAB_NAMESPACE_RULES[1..]
+
   def parse_entry(entry, provider : Provider = Provider::GitHub, *, roster = false) : {String, String?}?
     parts = (provider.git_hub? ? entry.strip : entry).split(':')
     return nil unless parts.size == 1 || parts.size == 2
@@ -329,7 +395,14 @@ struct AuthKeysHub
     return nil if value.empty? || entry.includes?(',')
     return nil if login && !self.class.valid_login_name?(login)
 
-    return nil if roster && provider.git_hub? && !value.matches?(/\A[^\/]+\/[^\/]+\z/)
+    if provider.git_lab?
+      segments = roster ? value.split('/') : [value]
+      return nil unless segments.all? do |segment|
+                          segment.matches?(GITLAB_NAMESPACE_SEGMENT) && GITLAB_EXCLUDED_SUFFIXES.none? { |suffix| segment.ends_with?(suffix) }
+                        end
+    elsif roster && !value.matches?(/\A[^\/]+\/[^\/]+\z/)
+      return nil
+    end
 
     {value, login}
   end
@@ -380,27 +453,26 @@ struct AuthKeysHub
 
   def refresh_github_team(org, team)
     params = URI::Params.encode({"per_page" => "100", "page" => "1"})
-    uri = github_api_uri("/orgs/#{org}/teams/#{team}/members", params)
-    client = make_client(uri)
-    headers = HTTP::Headers{"Authorization" => "bearer #{github_token}", "User-Agent" => "auth-keys-hub"}
-    loop do
-      response = client.get(uri.request_target, headers: headers)
-      unless response.status.ok?
-        mark_incomplete("could not list github team #{org}/#{team}: #{response.status}")
-        break
-      end
+    path = "/orgs/#{URI.encode_path_segment(org)}/teams/#{URI.encode_path_segment(team)}/members"
+    uri = github_api_uri(path, params)
 
-      Array(NamedTuple(login: String)).from_json(response.body).each do |member|
+    client = make_client(uri)
+    client.before_request do |request|
+      request.headers.merge!(HTTP::Headers{
+        "Accept"               => "application/vnd.github+json",
+        "Authorization"        => "bearer #{github_token}",
+        "User-Agent"           => "auth-keys-hub",
+        "X-GitHub-Api-Version" => "2022-11-28",
+      })
+    end
+
+    each_page(client, uri, "members of github team #{org}/#{team}", provider: Provider::GitHub) do |body|
+      Array(NamedTuple(login: String)).from_json(body).each do |member|
         users << UpstreamUser.new(Provider::GitHub, member[:login])
       end
-      next_link = /<([^>]+)>; rel="next"/.match(response.headers["Link"]? || "")
-      break unless next_link
-      uri = URI.parse(next_link[1])
     end
-  rescue ex
-    mark_incomplete("could not list github team #{org}/#{team}: #{ex.message}")
-  ensure
-    client.try &.close
+  rescue ex : FetchError
+    mark_incomplete(ex.to_s)
   end
 
   def refresh_gitlab_groups
@@ -415,61 +487,225 @@ struct AuthKeysHub
   end
 
   def refresh_gitlab_group(group)
-    base = parse_host(gitlab_host)
-    uri = URI.new(base.scheme, base.host, base.port, "/api/v4/groups/#{group}/members/all")
-    client = make_client(uri)
+    # Nested groups arrive as `parent/child` and the API wants them as a single
+    # URL-encoded path segment.
+    path = "/api/v4/groups/#{URI.encode_path_segment(group)}/members/all"
     headers = HTTP::Headers{"PRIVATE-TOKEN" => gitlab_token.not_nil!}
-    page = "1"
+    each_gitlab_page(path, "members of gitlab group #{group}", headers, state: "active") do |body|
+      active_gitlab_accounts(body).each do |member|
+        users << UpstreamUser.new(Provider::GitLab, member[:username], gitlab_account_id(member))
+      end
+    end
+  rescue ex : FetchError
+    mark_incomplete(ex.to_s)
+  end
+
+  private def active_gitlab_accounts(body)
+    Array(GitLabAccount).from_json(body).select { |account| account[:state] == "active" }
+  end
+
+  private def gitlab_account_id(account : GitLabAccount) : Int64
+    id = account[:id]
+    raise FetchError.new("invalid GitLab account ID #{id} for #{account[:username]}") unless id > 0
+    id
+  end
+
+  private def resolve_gitlab_username(name, headers) : Int64?
+    id = nil
+    each_gitlab_page("/api/v4/users", "account for GitLab user #{name}", headers, username: name) do |body|
+      active_gitlab_accounts(body).each do |account|
+        next unless account[:username].compare(name, case_insensitive: true) == 0
+        candidate = gitlab_account_id(account)
+        if id && id != candidate
+          raise FetchError.new("multiple GitLab account IDs matched #{name.inspect}")
+        end
+        id = candidate
+      end
+    end
+    id
+  end
+
+  private def each_gitlab_page(path, source, headers : HTTP::Headers? = nil, *, user_not_found = false, **filters, & : String ->)
+    uri = parse_host(gitlab_host)
+    uri.path = path
+    uri.query = URI::Params.encode(filters.merge({per_page: "100", page: "1"}))
+    each_page(make_client(uri), uri, source, headers, provider: Provider::GitLab, user_not_found: user_not_found) do |body|
+      yield body
+    end
+  end
+
+  private def each_page(client, uri, source, headers : HTTP::Headers? = nil, *, provider : Provider, user_not_found = false, & : String ->)
+    original = uri
+    page = 1
     loop do
-      uri.query = URI::Params.encode({"per_page" => "100", "page" => page, "state" => "active"})
-      response = client.get(uri.request_target, headers: headers)
-      unless response.status.ok?
-        mark_incomplete("could not list gitlab group #{group}: #{response.status}")
-        break
+      response = request_with_retry(client, uri.request_target, headers, allow_not_found: user_not_found && page == 1)
+      raise FetchError.new("could not fetch #{source} on page #{page}") unless response
+
+      if response.status.not_found?
+        return if JSON.parse(response.body).as_h?.try(&.["message"]?) == "404 User Not Found"
+        raise FetchError.new("unexpected HTTP 404 for #{source}")
       end
 
-      Array(NamedTuple(username: String)).from_json(response.body).each do |member|
-        users << UpstreamUser.new(Provider::GitLab, member[:username])
+      yield response.body
+
+      link_header = response.headers["Link"]?
+      target = link_header.try { |header| next_link(header, uri, original) }
+      case provider
+      in Provider::GitHub
+        break unless target
+        next_page = target.query_params["page"]?
+        next_number = next_page.try &.to_i32?
+        unless next_number && next_number > page
+          raise FetchError.new("invalid GitHub Link page #{next_page.inspect} after page #{page} for #{source}")
+        end
+        uri = target
+      in Provider::GitLab
+        next_page = response.headers["x-next-page"]?.presence
+        link_page = target.try { |link| link.query_params["page"]? }
+        if link_header && (link_page != next_page || (target && !link_page))
+          raise FetchError.new("GitLab pagination headers disagree after page #{page} for #{source}")
+        end
+        break unless next_page
+        next_number = next_page.to_i32?
+        unless next_number && next_number.to_i64 == page.to_i64 + 1
+          raise FetchError.new("invalid x-next-page #{next_page.inspect} after page #{page} for #{source}")
+        end
+        uri = uri.dup
+        params = uri.query_params
+        params["page"] = next_page
+        uri.query_params = params
       end
-      next_page = response.headers["x-next-page"]?.presence
-      break unless next_page
-      page = next_page
+      page = next_number
     end
-  rescue ex
-    mark_incomplete("could not list gitlab group #{group}: #{ex.message}")
+  rescue ex : JSON::ParseException | JSON::SerializableError
+    raise FetchError.new("could not parse #{source} on page #{page}: #{ex.message}")
+  rescue ex : URI::Error
+    raise FetchError.new("could not parse the next page URI for #{source}: #{ex.message}")
+  ensure
+    client.close
+  end
+
+  private LINK_TOKEN = /[!\#$%&'*+.^_`|~0-9A-Za-z-]+/
+  private LINK_WS    = /[ \t]*/
+
+  private def next_link(header, uri, original) : URI?
+    scanner = StringScanner.new(header)
+    target = nil
+    loop do
+      scanner.skip(/[ \t,]*/)
+      break if scanner.eos?
+      link = scanner.scan(/<[^>]*>/) || raise FetchError.new("malformed pagination Link")
+      relations = nil
+      anchor = false
+      scanner.skip(LINK_WS)
+      while scanner.skip(';')
+        scanner.skip(LINK_WS)
+        parameter = scanner.scan(LINK_TOKEN) || raise FetchError.new("malformed pagination Link parameter")
+        scanner.skip(LINK_WS)
+        value = nil
+        if scanner.skip('=')
+          scanner.skip(LINK_WS)
+          if quoted = scanner.scan(/"(?:[^"\\\r\n]|\\[^\r\n])*"/)
+            value = quoted[1...-1].gsub(/\\(.)/, "\\1")
+          else
+            value = scanner.scan(LINK_TOKEN) || raise FetchError.new("malformed pagination Link value")
+          end
+          scanner.skip(LINK_WS)
+        end
+        case parameter.downcase
+        when "rel"
+          relations ||= (value || raise FetchError.new("missing or empty pagination Link relation")).split
+        when "anchor"
+          anchor = true
+        end
+      end
+      unless relations && !relations.empty?
+        raise FetchError.new("missing or empty pagination Link relation")
+      end
+      if relations.any? { |relation| relation.downcase == "next" }
+        raise FetchError.new("ambiguous pagination Link next relation") if target || anchor
+        target = uri.resolve(link[1...-1]).normalize!
+        origin = original.normalize
+        unless target.scheme == origin.scheme && target.host == origin.host && target.port == origin.port &&
+               target.path == original.path && target.user.nil? && target.password.nil? && target.fragment.nil?
+          raise FetchError.new("pagination Link changed the resource")
+        end
+      end
+      break if scanner.eos?
+      raise FetchError.new("malformed pagination Link separator") unless scanner.skip(',')
+    end
+    target
+  end
+
+  private def each_key_page(user : UpstreamUser, & : Array(String) ->)
+    name = URI.encode_path_segment(user.name)
+    case user.provider
+    in Provider::GitHub
+      each_github_key_page(user.name, "/#{name}.keys") { |keys| yield keys }
+    in Provider::GitLab
+      if (path = gitlab_token_file) && !gitlab_token
+        raise FetchError.new(missing_token_reason("gitlab", "user #{user.name}", path))
+      end
+      headers = gitlab_token.try { |token| HTTP::Headers{"PRIVATE-TOKEN" => token} }
+      id = user.gitlab_id || resolve_gitlab_username(user.name, headers)
+      return unless id
+
+      each_gitlab_page("/api/v4/users/#{id}/keys", "keys for gitlab user #{user.name}", headers, user_not_found: true) do |body|
+        keys = Array(GitlabUserKey).from_json(body)
+        yield keys.select(&.viable?).map(&.key)
+      end
+    end
+  end
+
+  private def each_github_key_page(name, path, & : Array(String) ->)
+    client = make_client(parse_host(github_host))
+    response = request_with_retry(client, path, allow_not_found: true)
+    raise FetchError.new("Failed to fetch keys for github user #{name}") unless response
+
+    if response.status.not_found?
+      unless response.body.strip == "Not Found"
+        raise FetchError.new("unexpected HTTP 404 for keys of github user #{name}")
+      end
+      Log.warn { "No keys for github user #{name}: HTTP 404" }
+      return
+    end
+
+    yield response.body.lines
   ensure
     client.try &.close
+  end
+
+  private PUBLIC_KEY_TYPES = %w(ssh-rsa ssh-ed25519 ecdsa-sha2-nistp256 ecdsa-sha2-nistp384 ecdsa-sha2-nistp521
+    sk-ssh-ed25519@openssh.com sk-ecdsa-sha2-nistp256@openssh.com)
+
+  private def valid_public_key_line?(line : String) : Bool
+    match = /\A[ \t]*([^ \t\r\n\0]+)[ \t]+([A-Za-z0-9+\/]+=*)(?:[ \t]+[^\r\n\0]*)?\z/.match(line)
+    return false unless match && PUBLIC_KEY_TYPES.includes?(match[1])
+
+    input = IO::Memory.new("#{match[1]} #{match[2]}\n")
+    Process.run(@ssh_keygen, ["-l", "-f", "-"], input: input).success?
   end
 
   def parallel_keys(channel, user : UpstreamUser)
     lines = [] of String
     error = begin
-      github = user.provider.git_hub?
-      base = parse_host(github ? github_host : gitlab_host)
-      path = github ? "/#{user.name}.keys" : "/api/v4/users/#{user.name}/keys"
-      client = make_client(base)
-      response = client.get(path)
-      unless response.status.ok?
-        raise FetchError.new("could not fetch keys for #{user.name}: #{response.status}")
-      end
+      provider = user.provider.to_s.downcase
+      raise FetchError.new("invalid #{provider} user name") if user.name.matches?(/[\r\n\0]/)
 
-      keys = if github
-               response.body.lines.reject(&.empty?)
-             else
-               Array(GitlabUserKey).from_json(response.body).select(&.viable?).map(&.key)
-             end
-      keys.each { |key| lines << "#{key} #{user.name}" }
+      each_key_page(user) do |keys|
+        valid, invalid = keys.partition { |key| valid_public_key_line?(key) }
+        valid.each { |key| lines << "#{key} #{user.name}" }
+        raise FetchError.new("invalid public key for #{provider} user #{user.name}") unless invalid.empty?
+      end
       nil
     rescue ex
       ex
-    ensure
-      client.try &.close
     end
     channel.send({lines, error})
   end
 
   def refresh_keys
-    users.sort_by! { |user| {user.name, user.provider.value} }
+    users.sort_by! { |user| {user.name, user.provider.value, user.gitlab_id.nil? ? 1 : 0} }
     users.uniq! { |user| {user.name, user.provider} }
 
     Log.info { "Refreshing #{file} for #{users.map(&.name).join(", ")}" } unless users.empty?

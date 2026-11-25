@@ -212,6 +212,29 @@ describe AuthKeysHub do
     end
   end
 
+  describe "#github_api_uri" do
+    it "uses the dedicated api host for github.com" do
+      akh = test_hub
+      akh.github_host = "github.com"
+      akh.github_api_uri("/orgs/acme/teams/ops/members").to_s
+        .should eq "https://api.github.com/orgs/acme/teams/ops/members"
+    end
+
+    it "uses /api/v3 on the configured host for GitHub Enterprise" do
+      akh = test_hub
+      akh.github_host = "ghe.example.com"
+      akh.github_api_uri("/orgs/acme/teams/ops/members").to_s
+        .should eq "https://ghe.example.com/api/v3/orgs/acme/teams/ops/members"
+    end
+
+    it "keeps scheme and port of a full URL" do
+      akh = test_hub
+      akh.github_host = "http://ghe.example.com:8080"
+      akh.github_api_uri("/orgs/acme/teams/ops/members", "page=1").to_s
+        .should eq "http://ghe.example.com:8080/api/v3/orgs/acme/teams/ops/members?page=1"
+    end
+  end
+
   describe "#rotate_log" do
     it "moves the log aside once it reaches the limit" do
       with_tempdir do |test_dir|
@@ -541,6 +564,286 @@ describe AuthKeysHub do
         akh.outdated?.should be_true
       end
     end
+  end
+
+  describe "#read_tokens" do
+    it "resolves both token files" do
+      with_tempdir do |test_dir|
+        File.write(test_dir / "github", "ghp_token\n")
+        File.write(test_dir / "gitlab", "glpat_token\n")
+
+        akh = test_hub
+        akh.github_token_file = (test_dir / "github").to_s
+        akh.gitlab_token_file = (test_dir / "gitlab").to_s
+        akh.read_tokens
+
+        akh.github_token.should eq "ghp_token"
+        akh.gitlab_token.should eq "glpat_token"
+      end
+    end
+
+    it "leaves the token nil when the file cannot be read" do
+      with_tempdir do |dir|
+        akh = test_hub
+        akh.github_token_file = (dir / "missing-token").to_s
+        akh.read_tokens
+
+        akh.github_token.should be_nil
+      end
+    end
+
+    it "treats a blank token file as no token at all" do
+      with_tempdir do |test_dir|
+        # A secret that is not provisioned yet can exist and be empty. An empty
+        # string is truthy, so without this it would authenticate nothing while
+        # looking configured, and the roster would fail with a misleading reason.
+        File.write(test_dir / "github", "\n")
+
+        akh = test_hub
+        akh.github_token_file = (test_dir / "github").to_s
+        akh.read_tokens
+
+        akh.github_token.should be_nil
+      end
+    end
+  end
+
+  describe "#add_upstream_users" do
+    it "accepts GitLab namespace segments and checks login restrictions" do
+      akh = test_hub
+      akh.login_name = "developer"
+      akh.add_upstream_users(["_", "ops_", ".release:developer", "ops-", "ops:dev@domain", "acme/ops", "-ops", "ops.", "team.git", "team.atom"], AuthKeysHub::Provider::GitLab)
+
+      akh.users.map(&.name).should eq ["_", "ops_", ".release", "ops-"]
+      akh.incomplete_reasons.size.should eq 5
+    end
+
+    it "adds simple users" do
+      akh = test_hub
+      akh.add_upstream_users(["alice", "bob"], AuthKeysHub::Provider::GitHub)
+      akh.users.size.should eq 2
+      akh.users[0].name.should eq "alice"
+      akh.users[1].name.should eq "bob"
+      akh.users.map(&.provider).uniq.should eq [AuthKeysHub::Provider::GitHub]
+    end
+
+    it "filters users by login_name constraint" do
+      akh = test_hub
+      akh.login_name = "dev"
+      akh.add_upstream_users(["alice:dev", "bob:admin"], AuthKeysHub::Provider::GitHub)
+      akh.users.size.should eq 1
+      akh.users[0].name.should eq "alice"
+    end
+
+    it "accepts users without constraint when no login_name" do
+      akh = test_hub
+      akh.add_upstream_users(["alice", "bob:admin"], AuthKeysHub::Provider::GitHub)
+      akh.users.size.should eq 2
+    end
+
+    it "reports a malformed entry instead of dropping it silently" do
+      akh = test_hub
+      akh.add_upstream_users(["alice:dev:extra"], AuthKeysHub::Provider::GitHub)
+
+      akh.users.should be_empty
+      akh.incomplete?.should be_true
+      akh.incomplete_reasons.first.should contain "alice:dev:extra"
+    end
+
+    it "rejects entries with an empty name or login" do
+      akh = test_hub
+      akh.add_upstream_users(["alice:", ":dev", ""], AuthKeysHub::Provider::GitHub)
+
+      akh.users.should be_empty
+      akh.incomplete_reasons.size.should eq 3
+    end
+
+    it "keeps resolving the remaining entries" do
+      akh = test_hub
+      akh.add_upstream_users(["alice:dev:extra", "bob"], AuthKeysHub::Provider::GitHub)
+
+      akh.users.map(&.name).should eq ["bob"]
+      akh.incomplete?.should be_true
+    end
+  end
+
+  describe "#parse_entry" do
+    it "rejects a single configuration entry containing a comma" do
+      test_hub.parse_entry("release,engineering").should be_nil
+    end
+
+    it "splits a bare value" do
+      test_hub.parse_entry("alice").should eq({"alice", nil})
+    end
+
+    it "splits a value restricted to a login" do
+      test_hub.parse_entry("alice:developer").should eq({"alice", "developer"})
+    end
+
+    it "rejects more than one colon" do
+      test_hub.parse_entry("alice:dev:extra").should be_nil
+    end
+
+    it "rejects empty halves" do
+      akh = test_hub
+      akh.parse_entry("alice:").should be_nil
+      akh.parse_entry(":dev").should be_nil
+      akh.parse_entry("").should be_nil
+    end
+  end
+
+  describe "#refresh_github_teams" do
+    it "reports an entry without an organization rather than raising" do
+      akh = test_hub
+      akh.github_teams = ["acme"]
+      akh.refresh_github_teams
+
+      akh.incomplete?.should be_true
+      akh.incomplete_reasons.first.should contain "acme"
+    end
+
+    it "reports an entry with too many path segments" do
+      akh = test_hub
+      akh.github_teams = ["acme/ops/sub"]
+      akh.refresh_github_teams
+
+      akh.incomplete?.should be_true
+    end
+
+    it "reports an entry with an empty segment" do
+      akh = test_hub
+      akh.github_teams = ["acme/"]
+      akh.refresh_github_teams
+
+      akh.incomplete?.should be_true
+    end
+
+    it "reports a roster it holds no token for" do
+      akh = test_hub
+      akh.github_teams = ["acme/ops"]
+      akh.github_token_file = "/nonexistent/github-token"
+      akh.refresh_github_teams
+
+      # Skipping the roster is indistinguishable from an empty team, which would
+      # rewrite the cache from the individually listed users alone.
+      akh.incomplete?.should be_true
+      akh.incomplete_reasons.first.should contain "/nonexistent/github-token"
+    end
+
+    it "reports a roster configured without any token file" do
+      akh = test_hub
+      akh.github_teams = ["acme/ops"]
+      akh.refresh_github_teams
+
+      akh.incomplete_reasons.first.should contain "without a token"
+    end
+
+    it "reports a missing token once rather than once per entry" do
+      akh = test_hub
+      akh.github_teams = ["acme/ops", "acme/dev"]
+      akh.refresh_github_teams
+
+      akh.incomplete_reasons.size.should eq 1
+    end
+
+    it "stays silent when no team applies to this login" do
+      akh = test_hub
+      akh.login_name = "alice"
+      akh.github_teams = ["acme/ops:deploy"]
+      akh.github_token_file = "/nonexistent/github-token"
+      akh.refresh_github_teams
+
+      # This login never needed the roster, so a token it cannot use is not a
+      # reason to freeze alice's refresh at the cache and start a cooldown.
+      akh.incomplete?.should be_false
+    end
+  end
+
+  describe "#refresh_gitlab_groups" do
+    it "checks every segment of a nested GitLab namespace" do
+      akh = test_hub
+      akh.login_name = "developer"
+      akh.gitlab_groups = ["acme.git/ops:developer", "acme/ops.atom:developer", ".acme/ops_:developer"]
+      akh.refresh_gitlab_groups
+
+      akh.incomplete_reasons.size.should eq 3
+      akh.incomplete_reasons.last.should contain "without a token"
+    end
+
+    it "reports an entry with an empty path segment" do
+      akh = test_hub
+      akh.gitlab_groups = ["parent//child"]
+      akh.refresh_gitlab_groups
+
+      akh.incomplete?.should be_true
+    end
+
+    it "skips a group restricted to another login without complaining" do
+      akh = test_hub
+      akh.login_name = "alice"
+      akh.gitlab_groups = ["ops:bob"]
+      akh.refresh_gitlab_groups
+
+      akh.incomplete?.should be_false
+    end
+
+    it "reports a roster it holds no token for" do
+      akh = test_hub
+      akh.gitlab_groups = ["ops"]
+      akh.gitlab_token_file = "/nonexistent/gitlab-token"
+      akh.refresh_gitlab_groups
+
+      akh.incomplete?.should be_true
+      akh.incomplete_reasons.first.should contain "/nonexistent/gitlab-token"
+    end
+
+    it "stays silent when no group applies to this login" do
+      akh = test_hub
+      akh.login_name = "alice"
+      akh.gitlab_groups = ["ops:bob"]
+      akh.gitlab_token_file = "/nonexistent/gitlab-token"
+      akh.refresh_gitlab_groups
+
+      akh.incomplete?.should be_false
+    end
+  end
+end
+
+describe AuthKeysHub::GitlabUserKey do
+  it "considers key viable when not expired" do
+    key = AuthKeysHub::GitlabUserKey.from_json(%(
+      {
+        "title": "test",
+        "key": "ssh-rsa AAAA...",
+        "usage_type": "auth",
+        "expires_at": "#{(Time.utc + 1.day).to_rfc3339}"
+      }
+    ))
+    key.viable?.should be_true
+  end
+
+  it "considers key non-viable when expired" do
+    key = AuthKeysHub::GitlabUserKey.from_json(%(
+      {
+        "title": "test",
+        "key": "ssh-rsa AAAA...",
+        "usage_type": "auth",
+        "expires_at": "#{(Time.utc - 1.day).to_rfc3339}"
+      }
+    ))
+    key.viable?.should be_false
+  end
+
+  it "considers key viable when expires_at is null" do
+    key = AuthKeysHub::GitlabUserKey.from_json(%(
+      {
+        "title": "test",
+        "key": "ssh-rsa AAAA...",
+        "usage_type": "auth",
+        "expires_at": null
+      }
+    ))
+    key.viable?.should be_true
   end
 end
 

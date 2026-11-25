@@ -36,6 +36,7 @@ gitlab_groups = [] of String
 gitlab_users = [] of String
 gitlab_token_file : String? = nil
 dir : Path? = nil
+ssh_keygen : String? = nil
 fallback_key : String? = nil
 login_name : String? = nil
 force = false
@@ -55,6 +56,7 @@ begin
     parser.on("--gitlab-users=NAMES", "GitLab user names, comma separated") { |value| gitlab_users = value.split(",") }
 
     parser.on("--dir=PATH", "Directory for storing cache and log files") { |value| dir = Path.new(value) }
+    parser.on("--ssh-keygen=PATH", "Absolute path to OpenSSH ssh-keygen") { |value| ssh_keygen = value }
     parser.on("--fallback=KEY", "Key served when no cache is readable") { |value|
       abort "ERROR: --fallback expects a non-empty key, got #{value.inspect}" if value.empty?
       fallback_key = value
@@ -80,6 +82,7 @@ begin
 
   akh = AuthKeysHub.new(
     dir: required_flag("--dir", dir),
+    ssh_keygen: required_flag("--ssh-keygen", ssh_keygen),
     github_host: github_host,
     gitlab_host: gitlab_host,
     ttl: ttl,

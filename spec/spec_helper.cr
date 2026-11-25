@@ -11,9 +11,14 @@ def with_tempdir(&)
   end
 end
 
-def test_hub
+def test_ssh_keygen
+  Process.find_executable("ssh-keygen") || raise "ssh-keygen is required to run the specs"
+end
+
+def test_hub(ssh_keygen = test_ssh_keygen)
   AuthKeysHub.new(
     dir: Path.new(File.tempname("auth-keys-hub-unused", nil)),
+    ssh_keygen: ssh_keygen,
     github_host: "github.invalid",
     gitlab_host: "gitlab.invalid",
     ttl: 15.minutes,
