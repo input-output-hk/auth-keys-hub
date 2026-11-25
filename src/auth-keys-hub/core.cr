@@ -57,6 +57,66 @@ struct AuthKeysHub
     GitLab
   end
 
+  private class RefreshProgress
+    private enum State
+      Idle
+      Running
+      Expired
+    end
+
+    @state = State::Idle
+    @lock = Sync::Mutex.new
+    @validators = Set(Process).new
+
+    def expired? : Bool
+      @lock.synchronize { @state.expired? }
+    end
+
+    def start : Bool
+      @lock.synchronize do
+        return false if @state.expired?
+        @state = State::Running
+        true
+      end
+    end
+
+    def finish : Bool
+      @lock.synchronize do
+        return false if @state.expired?
+        @state = State::Idle
+        true
+      end
+    end
+
+    def track(child : Process) : Bool
+      @lock.synchronize do
+        return false if @state.expired?
+        @validators.add(child)
+        true
+      end
+    end
+
+    def untrack(child : Process) : Nil
+      @lock.synchronize { @validators.delete(child) }
+    end
+
+    def expire : Bool
+      validators = @lock.synchronize do
+        running = @state.running?
+        @state = State::Expired
+        return false unless running
+        @validators.to_a
+      end
+
+      validators.each do |child|
+        child.terminate(graceful: false) if child.exists?
+      rescue ex
+        Log.error(exception: ex) { "Could not stop OpenSSH validator #{child.pid}" }
+      end
+      true
+    end
+  end
+
   record UpstreamUser, provider : Provider, name : String, gitlab_id : Int64? = nil
   private alias GitLabAccount = NamedTuple(username: String, id: Int64, state: String)
 
@@ -89,6 +149,7 @@ struct AuthKeysHub
   property timeout : Time::Span
   property max_attempts : Int32
   property log_max_bytes : Int64
+  @refresh_progress = RefreshProgress.new
 
   def initialize(
     *,
@@ -327,6 +388,13 @@ struct AuthKeysHub
     Log.error(exception: ex) { "Cannot record refresh outcome in #{incomplete_refresh_marker}" }
   end
 
+  def expire_refresh(display_path : Path)
+    return unless @refresh_progress.expire
+
+    record_refresh_outcome(incomplete: true)
+    Log.warn { "#{INCOMPLETE_REFRESH}: deadline exceeded for #{display_path}" }
+  end
+
   def refresh
     require_trusted_directory
     return unless force || outdated?
@@ -346,8 +414,10 @@ struct AuthKeysHub
       # Re-check inside the lock: a process we waited for may have just
       # refreshed the cache, or just failed to. The cache is kept even when
       # forcing, so that it remains available as a fallback if the refresh fails.
+      return if @refresh_progress.expired?
       return unless force || outdated?
       return if cooling_down?
+      return unless @refresh_progress.start
 
       users.clear
       incomplete_reasons.clear
@@ -368,8 +438,10 @@ struct AuthKeysHub
         mark_incomplete(ex.message || ex.class.name)
         raise ex
       ensure
-        record_refresh_outcome
-        report_incomplete if incomplete?
+        if @refresh_progress.finish
+          record_refresh_outcome
+          report_incomplete if incomplete?
+        end
       end
     end
   end
@@ -679,11 +751,17 @@ struct AuthKeysHub
     sk-ssh-ed25519@openssh.com sk-ecdsa-sha2-nistp256@openssh.com)
 
   private def valid_public_key_line?(line : String) : Bool
+    return false if @refresh_progress.expired?
+
     match = /\A[ \t]*([^ \t\r\n\0]+)[ \t]+([A-Za-z0-9+\/]+=*)(?:[ \t]+[^\r\n\0]*)?\z/.match(line)
     return false unless match && PUBLIC_KEY_TYPES.includes?(match[1])
 
     input = IO::Memory.new("#{match[1]} #{match[2]}\n")
-    Process.run(@ssh_keygen, ["-l", "-f", "-"], input: input).success?
+    child = Process.new(@ssh_keygen, ["-l", "-f", "-"], input: input)
+    child.terminate(graceful: false) unless @refresh_progress.track(child)
+    child.wait.success?
+  ensure
+    @refresh_progress.untrack(child) if child
   end
 
   def parallel_keys(channel, user : UpstreamUser)
@@ -731,6 +809,7 @@ struct AuthKeysHub
     end
 
     channel.close
+    return if @refresh_progress.expired?
 
     if incomplete?
       if with_readable_cache { true }
@@ -760,6 +839,7 @@ struct AuthKeysHub
         fd.chmod(0o644)
         fd.fsync
       end
+      return if @refresh_progress.expired?
 
       File.rename(tmp, file)
       File.open(dir, &.fsync)

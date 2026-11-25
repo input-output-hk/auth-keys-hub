@@ -156,6 +156,7 @@
             sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           };
         requiredCliArgs = lib.escapeShellArgs (renderTestCliFlags {} ["dir"]);
+
         # The Linux Nix sandbox can report its root as the overflow UID.
         # Give cache checks a root owned by the build user.
         runCacheCheck = name: attrs: script:
@@ -176,6 +177,7 @@
               touch "$out"
             ''
           );
+
       in {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
@@ -234,6 +236,143 @@
             # Verify the package builds successfully
             build = config.packages.auth-keys-hub;
 
+            empty-fallback =
+              pkgs.runCommand "auth-keys-hub-empty-fallback" {
+                acceptsEmptyFallback = lib.boolToString (moduleOptions.fallback.type.check "");
+              } ''
+                dir="$TMPDIR/data"
+                if ${config.packages.auth-keys-hub}/bin/auth-keys-hub \
+                  ${requiredCliArgs} --dir "$dir" --fallback "" > stdout.txt 2> stderr.txt; then
+                  echo 'expected --fallback "" to exit with an error' >&2
+                  exit 1
+                fi
+                test ! -s stdout.txt
+                test ! -e "$dir"
+                grep -Fx 'ERROR: --fallback expects a non-empty key, got ""' stderr.txt
+                if test "$acceptsEmptyFallback" = true; then
+                  echo 'the NixOS fallback option accepted an empty string' >&2
+                  exit 1
+                fi
+                touch $out
+              '';
+
+            # An unreachable API with no key source must exit 1, leave stdout
+            # and the cache absent of keys, and record the failure for cooldown.
+            #
+            # A closed port exercises transport failure even outside a network sandbox.
+            unreachable-api = runCacheCheck "auth-keys-hub-unreachable-api" {} ''
+              dir="$PWD/data"
+              mkdir -p "$dir"
+
+              status=0
+              ${config.packages.auth-keys-hub}/bin/auth-keys-hub \
+                ${requiredCliArgs} --github-host http://127.0.0.1:1 \
+                --github-users nobody \
+                --dir "$dir" \
+                --user testuser \
+                --ttl 0s > stdout.txt || status=$?
+
+              test "$status" -eq 1 \
+                || { echo "expected exit status 1, got $status" >&2; exit 1; }
+
+              if test -s stdout.txt; then
+                echo "expected no keys on stdout, got:" >&2
+                cat stdout.txt >&2
+                exit 1
+              fi
+
+              test ! -e "$dir/authorized_keys_testuser" \
+                || { echo "a cache was fabricated from an incomplete refresh" >&2; exit 1; }
+
+              grep -q 'refresh incomplete' "$dir/log" \
+                || { echo "the failure was not reported" >&2; exit 1; }
+
+              test -e "$dir/.authorized_keys_testuser.failed" \
+                || { echo "the failure was not remembered for the next attempt" >&2; exit 1; }
+            '';
+
+            time-spans = let
+              types = map (name: moduleOptions.${name}.type) ["ttl" "timeout" "retryCooldown"];
+              units = ["d" "h" "m" "s"];
+              valid = ["0s" "1d2h3m4s" "1d3m"] ++ map (unit: "0002147483647${unit}") units;
+              invalid = ["" "30m1h" "1h1h" "1h3" "3m4d"] ++ map (unit: "2147483648${unit}") units;
+              unexpected = lib.concatMap (type:
+                map (value: "rejected ${builtins.toJSON value}") (lib.filter (value: !type.check value) valid)
+                ++ map (value: "accepted ${builtins.toJSON value}") (lib.filter type.check invalid))
+              types;
+            in
+              assert lib.assertMsg (unexpected == []) "unexpected time span validation: ${builtins.concatStringsSep ", " unexpected}";
+                pkgs.runCommand "auth-keys-hub-time-spans" {} "echo 'Nix time span checks passed'; touch $out";
+
+            cli-and-option-validation = let
+              entryTypes = with moduleOptions; [github.users.type github.teams.type gitlab.users.type gitlab.groups.type];
+              validEntries = ["alice:ops" "acme/team:ops" "alice:ops" "a/b:ops"];
+              entryChecks =
+                lib.zipListsWith (type: entry:
+                  type.nestedTypes.elemType.check entry && ! (type.nestedTypes.elemType.check "${entry},release"))
+                entryTypes
+                validEntries;
+              gitlabUsers = moduleOptions.gitlab.users.type.nestedTypes.elemType.check;
+              gitlabGroups = moduleOptions.gitlab.groups.type.nestedTypes.elemType.check;
+              validGitlabUsers = ["_" "ops_" ".release:developer" "ops-" "ops:dev@domain"];
+              validGitlabGroups = validGitlabUsers ++ ["acme/ops_:developer"];
+              invalidGitlabGroups = ["-ops" "ops." "acme.git/ops" "acme/ops.atom" "acme//ops" "ops:.dev" "ops:" "ops,dev"];
+              invalidGitlabUsers = invalidGitlabGroups ++ ["acme/ops"];
+              attempts = moduleOptions.maxAttempts.type.check;
+              dataDir = moduleOptions.dataDir.type.check;
+            in
+              assert lib.assertMsg (lib.all (x: x) entryChecks) "expected every list entry type to reject commas";
+              assert lib.assertMsg (lib.all gitlabUsers validGitlabUsers && lib.all gitlabGroups validGitlabGroups) "rejected a valid GitLab namespace entry (e.g. ops_)";
+              assert lib.assertMsg (! (lib.any gitlabUsers invalidGitlabUsers || lib.any gitlabGroups invalidGitlabGroups)) "accepted an invalid GitLab namespace entry";
+              assert lib.assertMsg (attempts 2147483647 && ! (attempts 2147483648)) "expected maxAttempts to fit in Int32";
+              assert lib.assertMsg (dataDir "/var/lib/auth-keys-hub" && ! (dataDir "/var/lib/auth keys")) "expected dataDir to reject whitespace";
+              assert lib.assertMsg (! (dataDir "var/lib/auth-keys-hub" || dataDir "/var/lib/auth-keys-hub-%v")) "expected dataDir to reject relative paths and tmpfiles specifiers";
+                runCacheCheck "auth-keys-hub-cli-and-option-validation" {} ''
+                  hub=${lib.getExe config.packages.auth-keys-hub}
+                  status=0
+                  "$hub" ${requiredCliArgs} > stdout.txt 2> stderr.txt || status=$?
+                  test "$status" -eq 1
+                  test ! -s stdout.txt
+                  grep -Fx 'ERROR: missing required flag --dir' stderr.txt
+
+                  status=0
+                  "$hub" ${lib.escapeShellArgs (renderTestCliFlags {} ["dir" "ssh-keygen"])} --dir "$PWD/data" > stdout.txt 2> stderr.txt || status=$?
+                  test "$status" -eq 1
+                  test ! -s stdout.txt
+                  grep -Fx 'ERROR: missing required flag --ssh-keygen' stderr.txt
+
+                  status=0
+                  "$hub" ${requiredCliArgs} --dir "$PWD/data" --ssh-keygen ssh-keygen > stdout.txt 2> stderr.txt || status=$?
+                  test "$status" -eq 1
+                  test ! -s stdout.txt
+                  grep -Fx 'ERROR: --ssh-keygen expects an absolute path, got "ssh-keygen"' stderr.txt
+
+                  "$hub" ${requiredCliArgs} --dir "$PWD/data" --max-attempts 2147483647 \
+                    --log-max-bytes 2147483648 --ttl 0002147483647s
+                  test -f data/authorized_keys
+
+                  chmod g+w data
+                  status=0
+                  "$hub" ${requiredCliArgs} --dir "$PWD/data" > stdout.txt 2> stderr.txt || status=$?
+                  test "$status" -eq 1
+                  test ! -s stdout.txt
+                  grep -F 'Untrusted cache directory' stderr.txt
+                  "$hub" ${requiredCliArgs} --dir "$PWD/data" --fallback test-fallback > stdout.txt 2> stderr.txt
+                  grep -Fx 'test-fallback' stdout.txt
+                  chmod g-w data
+
+                  for unit in d h m s; do
+                    status=0
+                    "$hub" ${requiredCliArgs} --dir "$PWD/data" --ttl "2147483648$unit" 2> stderr.txt || status=$?
+                    test "$status" -eq 1
+                    grep -Fx "ERROR: timespan component exceeds 2147483647 in \"2147483648$unit\"" stderr.txt
+                  done
+                  status=0
+                  "$hub" ${requiredCliArgs} --dir "$PWD/data" --max-attempts 2147483648 2> stderr.txt || status=$?
+                  test "$status" -eq 1
+                  grep -F 'ERROR: --max-attempts expects a positive integer' stderr.txt
+                '';
+
             # Run Crystal unit tests
             crystal-tests =
               runCacheCheck "auth-keys-hub-crystal-tests" {
@@ -249,19 +388,6 @@
                 export CRYSTAL_CACHE_DIR="$PWD/.crystal-cache"
                 crystal spec
               '';
-
-            time-spans = let
-              types = map (name: moduleOptions.${name}.type) ["ttl" "timeout" "retryCooldown"];
-              units = ["d" "h" "m" "s"];
-              valid = ["0s" "1d2h3m4s" "1d3m"] ++ map (unit: "0002147483647${unit}") units;
-              invalid = ["" "30m1h" "1h1h" "1h3" "3m4d"] ++ map (unit: "2147483648${unit}") units;
-              unexpected = lib.concatMap (type:
-                map (value: "rejected ${builtins.toJSON value}") (lib.filter (value: !type.check value) valid)
-                ++ map (value: "accepted ${builtins.toJSON value}") (lib.filter type.check invalid))
-              types;
-            in
-              assert lib.assertMsg (unexpected == []) "unexpected time span validation: ${builtins.concatStringsSep ", " unexpected}";
-                pkgs.runCommand "auth-keys-hub-time-spans" {} "echo 'Nix time span checks passed'; touch $out";
 
             # Check module flags and assertions at evaluation time. The NixOS
             # VM runs the default package through the real NixOS wrapper.
@@ -366,6 +492,21 @@
                 '';
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            refresh-deadline = import ./nixosTests/refresh-deadline.nix {
+              inherit pkgs requiredCliArgs runCacheCheck;
+              inherit (config.packages) auth-keys-hub;
+            };
+
+            log-write-failure = runCacheCheck "auth-keys-hub-log-write-failure" {} ''
+              mkdir -p data/authorized_keys
+              ln -s /dev/full data/log
+              ${lib.getExe config.packages.auth-keys-hub} ${requiredCliArgs} \
+                --dir "$PWD/data" --fallback test-fallback > stdout.txt 2> stderr.txt
+              test "$(cat stdout.txt)" = test-fallback
+              test "$(grep -c 'Cannot write to .*logging to stderr only' stderr.txt)" -eq 1
+              echo 'Log failure reported once and fallback served'
+            '';
+
             # The NixOS VM test requires a Linux builder.
             nixos-integration = import ./nixosTests/auth-keys-hub.nix {
               inherit pkgs renderTestCliFlags;

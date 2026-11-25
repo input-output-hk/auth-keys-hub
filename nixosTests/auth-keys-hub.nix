@@ -26,6 +26,11 @@
       serviceConfig.ExecStart = "${mockServer}/bin/mock-server 80 ${./mock-responses}";
     };
   };
+  stalledValidator = pkgs.writeShellScript "stalled-ssh-keygen" ''
+    echo "$$" > /var/lib/auth-keys-hub/validator.pid
+    trap "" HUP
+    exec ${pkgs.coreutils}/bin/sleep infinity
+  '';
 in
   pkgs.testers.runNixOSTest {
     name = "auth-keys-hub-integration";
@@ -462,7 +467,7 @@ in
 
       with subtest("the cache owner must be root or the command user"):
         cache = "/var/lib/auth-keys-hub/authorized_keys_owner-check"
-        command = f"{run_hub} --user owner-check --github-teams testorg/testteam --fallback owner-fallback"
+        command = f"{run_hub} --user owner-check --timeout 0s --fallback owner-fallback"
         sshserver.succeed(f"printf 'cached-key\\n' > {cache} && chmod 0644 {cache}")
         keys = sshserver.succeed(command)
         assert keys.strip() == "cached-key", keys
@@ -480,6 +485,27 @@ in
           "/rename.*\\.authorized_keys_write-test\\.tmp.*authorized_keys_write-test.*= 0/ {published = NR} "
           "/fsync\\(.*<\\/var\\/lib\\/auth-keys-hub>.*= 0/ {directory = NR} "
           f"END {{exit !(temp && temp < published && published < directory)}}' {trace}"
+        )
+
+      with subtest("refresh deadline kills the stalled OpenSSH validator"):
+        data = "/var/lib/auth-keys-hub"
+        command = (
+          "${pkgs.util-linux}/bin/setpriv --reuid=auth-keys-hub --regid=auth-keys-hub --init-groups "
+          f"{cli} --github-users alice --user validator-deadline "
+          "--timeout 1s --max-attempts 2 --fallback validator-fallback "
+          "--ssh-keygen ${stalledValidator}"
+        )
+        keys = sshserver.succeed(f"timeout 4s {command}")
+        validator_pid = int(sshserver.succeed(f"cat {data}/validator.pid"))
+        try:
+          sshserver.wait_until_succeeds(f"! kill -0 {validator_pid} 2>/dev/null", timeout=timedelta(seconds=3))
+        finally:
+          sshserver.execute(f"kill -KILL {validator_pid} 2>/dev/null")
+        assert keys.strip() == "validator-fallback", keys
+        sshserver.succeed(f"test -f {data}/.authorized_keys_validator-deadline.failed")
+        sshserver.succeed(
+          f'for input in {data}/.upstream-key* {data}/.authorized_keys_validator-deadline.upstream-key.*; '
+          'do test ! -e "$input" || exit 1; done'
         )
 
       with subtest("concurrent invocations share one refresh"):
