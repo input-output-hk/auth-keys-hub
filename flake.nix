@@ -156,6 +156,26 @@
             sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           };
         requiredCliArgs = lib.escapeShellArgs (renderTestCliFlags {} ["dir"]);
+        # The Linux Nix sandbox can report its root as the overflow UID.
+        # Give cache checks a root owned by the build user.
+        runCacheCheck = name: attrs: script:
+          pkgs.runCommand name attrs (
+            (
+              if pkgs.stdenv.hostPlatform.isLinux
+              then ''
+                ${lib.getExe pkgs.bubblewrap} --unshare-user \
+                  --ro-bind /nix/store /nix/store --bind "$PWD" "$PWD" \
+                  --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+                  --dev-bind /dev /dev --proc /proc --tmpfs /tmp --chdir "$PWD" \
+                  --symlink ${pkgs.runtimeShell} /bin/sh \
+                  ${pkgs.runtimeShell} -e ${pkgs.writeText "${name}.sh" script}
+              ''
+              else script
+            )
+            + ''
+              touch "$out"
+            ''
+          );
       in {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
@@ -216,18 +236,20 @@
 
             # Run Crystal unit tests
             crystal-tests =
-              pkgs.runCommand "auth-keys-hub-crystal-tests" {
+              runCacheCheck "auth-keys-hub-crystal-tests" {
                 nativeBuildInputs = [
                   pkgs.crystal
+                  pkgs.openssh
                   pkgs.pkg-config
                 ];
                 buildInputs = [pkgs.openssl];
               } ''
                 cp -r ${./.}/* .
                 chmod -R +w .
+                export CRYSTAL_CACHE_DIR="$PWD/.crystal-cache"
                 crystal spec
-                touch $out
               '';
+
             time-spans = let
               types = map (name: moduleOptions.${name}.type) ["ttl" "timeout" "retryCooldown"];
               units = ["d" "h" "m" "s"];
@@ -346,7 +368,7 @@
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             # NixOS integration test with mock GitHub/GitLab servers
             nixos-integration = import ./nixosTests/auth-keys-hub.nix {
-              inherit pkgs;
+              inherit pkgs renderTestCliFlags;
               inherit (config.packages) auth-keys-hub;
               nixosModule = inputs.self.nixosModules.auth-keys-hub;
             };
@@ -651,7 +673,7 @@
               readOnly = true;
               description = "Command line arguments derived from the options above.";
               default = renderCliFlags {
-                omit = ["ssh-keygen" "max-attempts" "log-max-bytes" "retry-cooldown" "timeout"];
+                omit = ["ssh-keygen"];
                 inherit lib cfg;
                 sshKeygen =
                   if pkgs.stdenv.hostPlatform.isMacOS

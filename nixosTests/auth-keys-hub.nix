@@ -2,7 +2,12 @@
   pkgs,
   auth-keys-hub,
   nixosModule,
+  renderTestCliFlags,
 }: let
+  cliFlags = pkgs.lib.escapeShellArgs (renderTestCliFlags {
+    github.host = "http://github";
+    gitlab.host = "http://gitlab";
+  } ["ssh-keygen"]);
   # Shared test fixture; its version is fixed and decoupled from the app.
   mockServer = pkgs.crystal.buildCrystalPackage {
     pname = "mock-server";
@@ -182,6 +187,9 @@ in
     testScript = ''
       start_all()
 
+      cli = ${builtins.toJSON "${pkgs.lib.getExe auth-keys-hub} ${cliFlags}"}
+      run_hub = f"sudo -u auth-keys-hub {cli}"
+
       with subtest("services initialize"):
         github.wait_for_unit("mock-github")
         github.wait_for_open_port(80)
@@ -322,5 +330,27 @@ in
         sshserver.succeed("grep -q ' alice$' /var/lib/auth-keys-hub/authorized_keys_constrained")
         # Verify bob's keys are NOT in the constrained cache file (bob:otherlimit doesn't match)
         sshserver.fail("grep -q ' bob$' /var/lib/auth-keys-hub/authorized_keys_constrained")
+
+      with subtest("the cache owner must be root or the command user"):
+        cache = "/var/lib/auth-keys-hub/authorized_keys_owner-check"
+        command = f"{run_hub} --user owner-check --github-teams testorg/testteam --fallback owner-fallback"
+        sshserver.succeed(f"printf 'cached-key\\n' > {cache} && chmod 0644 {cache}")
+        keys = sshserver.succeed(command)
+        assert keys.strip() == "cached-key", keys
+
+        sshserver.succeed(f"chown nobody {cache}")
+        keys = sshserver.succeed(command)
+        assert keys.strip() == "owner-fallback", keys
+
+      with subtest("production cache write syncs the file before rename and the directory after"):
+        trace = "/tmp/akh-cache-write.trace"
+        tracing = "${pkgs.lib.getExe pkgs.strace} -f -y -e trace=fsync,rename,renameat,renameat2"
+        sshserver.succeed(f"sudo -u auth-keys-hub {tracing} -o {trace} {cli} --user write-test --force")
+        sshserver.succeed(
+          "awk '/fsync\\(.*\\.authorized_keys_write-test\\.tmp>.*= 0/ {temp = NR} "
+          "/rename.*\\.authorized_keys_write-test\\.tmp.*authorized_keys_write-test.*= 0/ {published = NR} "
+          "/fsync\\(.*<\\/var\\/lib\\/auth-keys-hub>.*= 0/ {directory = NR} "
+          f"END {{exit !(temp && temp < published && published < directory)}}' {trace}"
+        )
     '';
   }

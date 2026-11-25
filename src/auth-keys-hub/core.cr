@@ -4,18 +4,34 @@ require "log"
 require "uri"
 require "time"
 
-def parse_time_span(input)
-  match = /^((?<d>\d+)d)?((?<h>\d+)h)?((?<m>\d+)m)?((?<s>\d+)s)?$/.match(input)
-  raise "invalid timespan" unless match
-  Time::Span.new(
-    days: match["d"]?.try &.to_i || 0,
-    hours: match["h"]?.try &.to_i || 0,
-    minutes: match["m"]?.try &.to_i || 0,
-    seconds: match["s"]?.try &.to_i || 0,
-  )
+lib LibC
+  fun geteuid : UidT
 end
 
 struct AuthKeysHub
+  def self.parse_time_span(input)
+    match = /\A(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?\z/.match(input)
+    # Every group is optional, so the pattern also matches the empty string, which
+    # would quietly become a zero span and mean "always refresh".
+    raise ArgumentError.new("invalid timespan #{input.inspect}") if match.nil? || input.empty?
+    days, hours, minutes, seconds = (1..4).map do |index|
+      component = match[index]?
+      next 0 unless component
+      component.to_i32? || raise ArgumentError.new("timespan component exceeds #{Int32::MAX} in #{input.inspect}")
+    end
+    Time::Span.new(days: days, hours: hours, minutes: minutes, seconds: seconds)
+  end
+
+  # Raised when keys for a user could not be fetched, as opposed to the user
+  # legitimately having no keys. The distinction decides whether an existing
+  # cache file may be replaced.
+  class FetchError < Exception
+  end
+
+  # Emitted once per refresh that could not see everything. Log-based alerting
+  # matches this exact string, so it must not be reworded casually.
+  INCOMPLETE_REFRESH = "refresh incomplete"
+
   struct GitlabUserKey
     include JSON::Serializable
 
@@ -33,340 +49,545 @@ struct AuthKeysHub
     end
   end
 
-  struct GitlabUser
-    include JSON::Serializable
-
-    @[JSON::Field(key: "username")]
-    property username : String
-
-    def initialize(@username)
-    end
-
-    def to_s
-      username
-    end
-
-    def <=>(other)
-      to_s <=> other.to_s
-    end
-
-    # fetch keys from gitlab
-    def keys(config, channel) : Array(String)
-      base_uri = config.parse_gitlab_uri
-      client = HTTP::Client.new(uri: base_uri)
-      client.read_timeout = 5.seconds
-      response = client.get("/api/v4/users/#{username}/keys")
-      unless response.status == HTTP::Status::OK
-        Log.warn { "Response for gitlab user #{username} was not OK" }
-        return [] of String
-      end
-      Array(GitlabUserKey).from_json(response.body).select(&.viable?).compact.map { |key|
-        "#{key.key} #{username}"
-      }
-    end
+  enum Provider
+    GitHub
+    GitLab
   end
 
-  struct GitHubUser
-    include JSON::Serializable
-
-    @[JSON::Field(key: "login")]
-    property login : String
-
-    def initialize(@login)
-    end
-
-    def to_s
-      login
-    end
-
-    def <=>(other)
-      to_s <=> other.to_s
-    end
-
-    def keys(config, channel) : Array(String)
-      base_uri = config.parse_github_uri
-      client = HTTP::Client.new(uri: base_uri)
-      client.connect_timeout = 5.seconds
-      client.write_timeout = 5.seconds
-      client.read_timeout = 5.seconds
-      response = client.get("/#{login}.keys")
-      unless response.status == HTTP::Status::OK
-        Log.warn { "Response for github user #{login} was not OK" }
-        return [] of String
-      end
-      (response.body.split("\n") - [""]).map { |line| "#{line} #{login}" }
-    end
-  end
-
-  alias User = GitHubUser | GitlabUser
+  record UpstreamUser, provider : Provider, name : String
 
   property fallback_key : String?
-  property login_user : String?
-  property users = [] of User
-  property dir = Path.new("/tmp")
+  getter login_name : String?
+  property users = [] of UpstreamUser
+  property dir : Path
 
-  property github_host = "github.com"
+  property github_host : String
   property github_users = [] of String
   property github_teams = [] of String
-  property github_token : String?
+  getter github_token : String?
+  property github_token_file : String?
 
-  property gitlab_host = "gitlab.com"
+  property gitlab_host : String
   property gitlab_users = [] of String
-  property gitlab_token : String?
+  getter gitlab_token : String?
+  property gitlab_token_file : String?
   property gitlab_groups = [] of String
 
-  property force = false
-  property ttl = Time::Span.new(hours: 1)
+  # Every reason this refresh could not fully enumerate who should have access:
+  # a roster listing that failed, one page of it that failed, or a user whose
+  # keys could not be fetched. Any of them means the view of upstream is partial
+  # and must not replace a cache built from a complete one.
+  property incomplete_reasons = [] of String
 
-  # Parse GitHub host, supporting both bare hostnames and full URLs
-  def parse_github_uri : URI
-    if github_host.includes?("://")
-      URI.parse(github_host)
+  property force = false
+  property ttl : Time::Span
+  property retry_cooldown : Time::Span
+  property timeout : Time::Span
+  property max_attempts : Int32
+  property log_max_bytes : Int64
+
+  def initialize(
+    *,
+    @dir,
+    @github_host,
+    @gitlab_host,
+    @ttl,
+    @retry_cooldown,
+    @timeout,
+    @max_attempts,
+    @log_max_bytes,
+  )
+  end
+
+  def login_name=(value : String?)
+    if value && !self.class.valid_login_name?(value)
+      raise ArgumentError.new("--user expects a login name, got #{value.inspect}")
+    end
+    @login_name = value
+  end
+
+  private def parse_host(host : String) : URI
+    URI.parse(host.includes?("://") ? host : "https://#{host}")
+  end
+
+  # github.com serves its REST API from a dedicated host, while GitHub
+  # Enterprise Server serves it from /api/v3 on the configured host.
+  def github_api_uri(path : String, query : String? = nil) : URI
+    base_uri = parse_host(github_host)
+    host = base_uri.host.not_nil!
+    if host == "github.com"
+      URI.new(base_uri.scheme, "api.github.com", base_uri.port, path, query)
     else
-      URI.parse("https://#{github_host}")
+      URI.new(base_uri.scheme, host, base_uri.port, path, query)
     end
   end
 
-  # Parse GitLab host, supporting both bare hostnames and full URLs
-  def parse_gitlab_uri : URI
-    if gitlab_host.includes?("://")
-      URI.parse(gitlab_host)
-    else
-      URI.parse("https://#{gitlab_host}")
-    end
+  def make_client(uri : URI) : HTTP::Client
+    client = HTTP::Client.new(uri: uri)
+    client.connect_timeout = timeout
+    client.read_timeout = timeout
+    client.write_timeout = timeout
+    client
   end
 
   def file
-    if login_user
-      dir / "authorized_keys_#{login_user}"
+    if login_name
+      dir / "authorized_keys_#{login_name}"
     else
       dir / "authorized_keys"
     end
   end
 
-  def github_teams_configured?
-    github_teams.any? && github_token
+  def log_file
+    dir / "log"
   end
 
-  def gitlab_groups_configured?
-    gitlab_groups.any? && gitlab_token
+  # Marks that the last refresh could not see all of upstream. Kept separate from
+  # the cache file so the cache's mtime keeps meaning "when the keys were last
+  # verified" rather than "when we last tried".
+  def incomplete_refresh_marker
+    sidecar("failed")
   end
 
-  def allowed_for_user?(name)
-    login_user ? name == login_user : true
+  def lock_file
+    sidecar("lock")
+  end
+
+  private def sidecar(suffix)
+    dir / ".#{file.basename}.#{suffix}"
+  end
+
+  # Rotate at the threshold and retain one previous generation.
+  def rotate_log
+    info = File.info?(log_file)
+    File.rename(log_file, "#{log_file}.1") if info && info.size >= log_max_bytes
+  end
+
+  def prepare_directory
+    @dir = prepare_directory_path(dir)
+  end
+
+  private def prepare_directory_path(path : Path) : Path
+    trusted_directory(path)
+  rescue ex : File::NotFoundError
+    raise ex if path.to_s.empty? || path == path.parent
+
+    child = prepare_directory_path(path.parent) / path.basename
+    Dir.mkdir_p(child, 0o700)
+    trusted_directory(child)
+  end
+
+  private def require_trusted_directory
+    @dir = trusted_directory(dir)
+  end
+
+  private def trusted_directory(path : Path) : Path
+    resolved = Path.new(File.realpath(path))
+    uid = LibC.geteuid.to_s
+    (resolved.parents << resolved).each do |component|
+      info = File.info(component, follow_symlinks: false)
+      next if info.directory? && info.owner_id.in?("0", uid) &&
+              !info.permissions.group_write? && !info.permissions.other_write?
+      raise IO::Error.new("Untrusted cache directory #{component}: expected a directory owned by root or the effective user with group and other writes disabled")
+    end
+    resolved
+  end
+
+  # Logging must never break authentication: when the log file cannot be
+  # opened, say why and carry on with stderr alone.
+  def open_log_file : IO::FileDescriptor?
+    require_trusted_directory
+    rotate_log
+    open_descriptor(log_file, LibC::O_WRONLY | LibC::O_APPEND | LibC::O_CREAT, 0o666)
+  rescue ex
+    Log.error(exception: ex) { "Cannot write to #{log_file}, logging to stderr only" }
+    nil
+  end
+
+  # Read tokens after the file log opens. A configured path still matters when
+  # the file supplies no credential.
+  def read_tokens
+    @github_token = github_token_file.try { |path| self.class.read_file(path).presence }
+    @gitlab_token = gitlab_token_file.try { |path| self.class.read_file(path).presence }
+  end
+
+  def missing_token_reason(kind, source, path) : String
+    if path
+      "could not load the #{kind} token file #{path}: missing, unreadable, or blank; skipping #{source}"
+    else
+      "#{kind} #{source} are configured without a token, skipping them"
+    end
+  end
+
+  def allows_login_name?(name)
+    login_name ? name == login_name : true
+  end
+
+  def mark_incomplete(reason)
+    incomplete_reasons << reason
+  end
+
+  def incomplete?
+    incomplete_reasons.any?
+  end
+
+  def report_incomplete
+    Log.warn { "#{INCOMPLETE_REFRESH}: #{incomplete_reasons.join("; ")}" }
   end
 
   def outdated?
-    info = File.info?(file)
-    return true unless info
-    (Time.utc - info.modification_time) > ttl
+    return true if File.exists?(incomplete_refresh_marker)
+
+    cached_at = with_readable_cache { |_, info| info.modification_time }
+    !cached_at || (Time.utc - cached_at) > ttl
   end
 
-  def update
-    File.delete?(file) if force
-    return unless outdated?
-
-    update_users(github_users, GitHubUser)
-    update_github_teams if github_teams_configured?
-
-    update_users(gitlab_users, GitlabUser)
-    update_gitlab_groups if gitlab_groups_configured?
-
-    update_keys
+  # sshd runs us once per key a client offers, including on the probe path where
+  # the client proves nothing, so an unauthenticated party controls how often we
+  # are invoked. Retrying a failing refresh every time turns each connection into
+  # a burst of upstream requests and keeps a rate limit alive by feeding it.
+  # `--force` is an operator asking for a refresh now, so it ignores this.
+  def cooling_down?
+    return false if force
+    info = File.info?(incomplete_refresh_marker)
+    return false unless info
+    (Time.utc - info.modification_time) < retry_cooldown
   end
 
-  def update_users(list, klass)
-    self.users += list.map { |s|
-      parts = s.strip.split(":")
-      case parts.size
-      when 1
-        klass.new(parts[0])
-      when 2
-        klass.new(parts[0]) if allowed_for_user?(parts[1])
+  # Keep the cooldown marker separate from the cache TTL.
+  def record_refresh_outcome(incomplete = incomplete?)
+    if incomplete
+      File.touch(incomplete_refresh_marker)
+    else
+      File.delete?(incomplete_refresh_marker)
+    end
+  rescue ex
+    Log.error(exception: ex) { "Cannot record refresh outcome in #{incomplete_refresh_marker}" }
+  end
+
+  def refresh
+    require_trusted_directory
+    return unless force || outdated?
+
+    if cooling_down?
+      Log.debug { "a refresh was incomplete less than #{retry_cooldown} ago, serving cache" }
+      return
+    end
+
+    File.open(lock_file, "w") do |lockfile|
+      unless try_lock(lockfile)
+        return if read_cache
+        Log.debug { "Waiting for refresh lock #{lock_file}" }
+        lockfile.flock_exclusive
       end
-    }.compact
-  end
 
-  def update_github_teams
-    github_teams.each { |org_team|
-      org, team = org_team.split("/")
-      parts = team.split(":")
-      if parts.size == 2
-        update_github_team(org, parts[0]) if allowed_for_user?(parts[1])
-      else
-        update_github_team(org, team)
+      # Re-check inside the lock: a process we waited for may have just
+      # refreshed the cache, or just failed to. The cache is kept even when
+      # forcing, so that it remains available as a fallback if the refresh fails.
+      return unless force || outdated?
+      return if cooling_down?
+
+      users.clear
+      incomplete_reasons.clear
+
+      begin
+        File.delete?(sidecar("tmp"))
+        # Only an attempted refresh reads tokens. The CLI has opened the log.
+        read_tokens
+
+        add_upstream_users(github_users, Provider::GitHub)
+        refresh_github_teams
+
+        add_upstream_users(gitlab_users, Provider::GitLab)
+        refresh_gitlab_groups
+
+        refresh_keys
+      rescue ex
+        mark_incomplete(ex.message || ex.class.name)
+        raise ex
+      ensure
+        record_refresh_outcome
+        report_incomplete if incomplete?
       end
-    }
+    end
   end
 
-  def update_github_team(org, team)
+  private def try_lock(lockfile) : Bool
+    lockfile.flock_exclusive(blocking: false)
+    true
+  rescue ex : IO::Error
+    raise ex unless ex.os_error.in?(Errno::EAGAIN, Errno::EWOULDBLOCK)
+    false
+  end
+
+  def parse_entry(entry, provider : Provider = Provider::GitHub, *, roster = false) : {String, String?}?
+    parts = (provider.git_hub? ? entry.strip : entry).split(':')
+    return nil unless parts.size == 1 || parts.size == 2
+
+    value = parts[0]
+    login = parts[1]?
+    return nil if value.empty? || entry.includes?(',')
+    return nil if login && !self.class.valid_login_name?(login)
+
+    return nil if roster && provider.git_hub? && !value.matches?(/\A[^\/]+\/[^\/]+\z/)
+
+    {value, login}
+  end
+
+  def reject_entry(kind, entry, shape)
+    mark_incomplete("malformed #{kind} #{entry.inspect}, expected #{shape}")
+  end
+
+  def add_upstream_users(list, provider : Provider)
+    list.each do |entry|
+      unless parsed = parse_entry(entry, provider)
+        reject_entry("user entry", entry, "name or name:login")
+        next
+      end
+
+      name, login = parsed
+      next if login && !allows_login_name?(login)
+
+      users << UpstreamUser.new(provider, name)
+    end
+  end
+
+  private def each_roster_entry(entries, provider, kind, shape, &)
+    entries.each do |entry|
+      unless parsed = parse_entry(entry, provider, roster: true)
+        reject_entry(kind, entry, shape)
+        next
+      end
+
+      roster, login = parsed
+      next if login && !allows_login_name?(login)
+
+      yield roster
+    end
+  end
+
+  def refresh_github_teams
+    each_roster_entry(github_teams, Provider::GitHub, "github team", "org/team or org/team:login") do |roster|
+      unless github_token
+        mark_incomplete(missing_token_reason("github", "teams", github_token_file))
+        return
+      end
+
+      org, team = roster.split('/', 2)
+      refresh_github_team(org, team)
+    end
+  end
+
+  def refresh_github_team(org, team)
     params = URI::Params.encode({"per_page" => "100", "page" => "1"})
-    base_uri = parse_github_uri
-    api_host = base_uri.scheme == "https" && base_uri.host == "github.com" ? "api.github.com" : base_uri.host.not_nil!
-    uri = URI.new(base_uri.scheme, api_host, base_uri.port, "/orgs/#{org}/teams/#{team}/members", params)
+    uri = github_api_uri("/orgs/#{org}/teams/#{team}/members", params)
+    client = make_client(uri)
+    headers = HTTP::Headers{"Authorization" => "bearer #{github_token}", "User-Agent" => "auth-keys-hub"}
+    loop do
+      response = client.get(uri.request_target, headers: headers)
+      unless response.status.ok?
+        mark_incomplete("could not list github team #{org}/#{team}: #{response.status}")
+        break
+      end
 
-    client = HTTP::Client.new(uri: uri)
-    client.read_timeout = 5.seconds
-    client.before_request do |request|
-      request.headers = HTTP::Headers{
-        "Accept"               => "application/vnd.github+json",
-        "Accept-Encoding"      => "gzip, deflate",
-        "Authorization"        => "bearer #{github_token}",
-        "Host"                 => uri.host.not_nil!,
-        "User-Agent"           => "auth-keys-hub",
-        "X-GitHub-Api-Version" => "2022-11-28",
-      }
-    end
-
-    update_github_team_page(client, uri)
-  end
-
-  def update_github_team_page(client, uri)
-    response = client.get(uri.request_target)
-    unless response.status == HTTP::Status::OK
-      Log.warn { "Response for #{uri.request_target} was not OK" }
-      return
-    end
-    users.concat Array(GitHubUser).from_json(response.body)
-
-    case response.headers["Link"]?
-    when /<(?<url>[^>]+)>; rel="next"/
-      update_github_team_page(client, URI.parse($~.try(&.["url"])))
+      Array(NamedTuple(login: String)).from_json(response.body).each do |member|
+        users << UpstreamUser.new(Provider::GitHub, member[:login])
+      end
+      next_link = /<([^>]+)>; rel="next"/.match(response.headers["Link"]? || "")
+      break unless next_link
+      uri = URI.parse(next_link[1])
     end
   rescue ex
-    Log.error(exception: ex) do
-      if response
-        response.inspect
-      else
-        "Failed to fetch #{uri}"
-      end
-    end
-  end
-
-  def update_gitlab_groups
-    gitlab_groups.each { |group|
-      parts = group.split(":")
-      if parts.size == 2
-        update_gitlab_group(parts[0]) if allowed_for_user?(parts[1])
-      else
-        update_gitlab_group(group)
-      end
-    }
-  end
-
-  def update_gitlab_group(group)
-    base_uri = parse_gitlab_uri
-    uri = URI.new(base_uri.scheme, base_uri.host, base_uri.port, "/api/v4/groups/#{group}/members/all")
-
-    client = HTTP::Client.new(uri: uri)
-    client.read_timeout = 5.seconds
-    client.before_request do |request|
-      request.headers["PRIVATE-TOKEN"] = gitlab_token.not_nil!
-    end
-
-    update_gitlab_group_page(client, uri)
-  end
-
-  def update_gitlab_group_page(client, uri, page = 1)
-    params = URI::Params.encode({"per_page" => "100", "page" => page.to_s, "state" => "active"})
-    uri.query = params
-    response = client.get(uri.request_target)
-    unless response.status == HTTP::Status::OK
-      Log.warn { "Response from #{uri.request_target} was not OK" }
-      return
-    end
-
-    users.concat Array(GitlabUser).from_json(response.body)
-
-    if (next_page = response.headers["x-next-page"]?) && next_page != ""
-      update_gitlab_group_page(client, uri, next_page.to_i)
-    end
-  rescue ex
-    Log.error(exception: ex) do
-      if response
-        response.inspect
-      else
-        "Failed to fetch #{uri}"
-      end
-    end
-  end
-
-  def parallel_keys(channel, user)
-    result = user.keys(self, channel)
-  rescue ex
-    Log.error(exception: ex) { "Failed to fetch key for #{user}" }
+    mark_incomplete("could not list github team #{org}/#{team}: #{ex.message}")
   ensure
-    if result
-      channel.send(result)
-    elsif ex
-      channel.send(ex)
+    client.try &.close
+  end
+
+  def refresh_gitlab_groups
+    each_roster_entry(gitlab_groups, Provider::GitLab, "gitlab group", "group, parent/child or group:login") do |group|
+      unless gitlab_token
+        mark_incomplete(missing_token_reason("gitlab", "groups", gitlab_token_file))
+        return
+      end
+
+      refresh_gitlab_group(group)
     end
   end
 
-  def update_keys
-    users.sort!
-    users.uniq!
+  def refresh_gitlab_group(group)
+    base = parse_host(gitlab_host)
+    uri = URI.new(base.scheme, base.host, base.port, "/api/v4/groups/#{group}/members/all")
+    client = make_client(uri)
+    headers = HTTP::Headers{"PRIVATE-TOKEN" => gitlab_token.not_nil!}
+    page = "1"
+    loop do
+      uri.query = URI::Params.encode({"per_page" => "100", "page" => page, "state" => "active"})
+      response = client.get(uri.request_target, headers: headers)
+      unless response.status.ok?
+        mark_incomplete("could not list gitlab group #{group}: #{response.status}")
+        break
+      end
 
-    if users.empty?
-      Log.debug { "No users matching this login name" }
-      File.delete?(file)
-      return
+      Array(NamedTuple(username: String)).from_json(response.body).each do |member|
+        users << UpstreamUser.new(Provider::GitLab, member[:username])
+      end
+      next_page = response.headers["x-next-page"]?.presence
+      break unless next_page
+      page = next_page
     end
+  rescue ex
+    mark_incomplete("could not list gitlab group #{group}: #{ex.message}")
+  ensure
+    client.try &.close
+  end
 
-    Log.debug { "Updating #{file} file for #{users.inspect}" }
+  def parallel_keys(channel, user : UpstreamUser)
+    lines = [] of String
+    error = begin
+      github = user.provider.git_hub?
+      base = parse_host(github ? github_host : gitlab_host)
+      path = github ? "/#{user.name}.keys" : "/api/v4/users/#{user.name}/keys"
+      client = make_client(base)
+      response = client.get(path)
+      unless response.status.ok?
+        raise FetchError.new("could not fetch keys for #{user.name}: #{response.status}")
+      end
 
-    channel = Channel(Array(String) | Exception).new
+      keys = if github
+               response.body.lines.reject(&.empty?)
+             else
+               Array(GitlabUserKey).from_json(response.body).select(&.viable?).map(&.key)
+             end
+      keys.each { |key| lines << "#{key} #{user.name}" }
+      nil
+    rescue ex
+      ex
+    ensure
+      client.try &.close
+    end
+    channel.send({lines, error})
+  end
+
+  def refresh_keys
+    users.sort_by! { |user| {user.name, user.provider.value} }
+    users.uniq! { |user| {user.name, user.provider} }
+
+    Log.info { "Refreshing #{file} for #{users.map(&.name).join(", ")}" } unless users.empty?
+
+    channel = Channel({Array(String), Exception?}).new
 
     users.each do |user|
       spawn parallel_keys(channel, user), name: user.inspect
     end
 
-    success = 0
+    lines = [] of String
 
-    File.open("#{file}.tmp", "w+") do |fd|
-      users.each do |user|
-        case recv = channel.receive
-        in Array(String)
-          recv.each do |line|
-            success += 1
-            fd.puts(line)
-          end
-        in Exception
-          Log.error(exception: recv) { "Updating keys for #{user}" }
-        end
+    users.size.times do
+      keys, error = channel.receive
+      lines.concat(keys)
+      case error
+      when FetchError
+        mark_incomplete(error.to_s)
+      when Exception
+        Log.error(exception: error) { "Fetching keys" }
+        mark_incomplete("could not fetch keys: #{error.message}")
       end
     end
 
     channel.close
 
-    if success == 0
-      Log.warn { "No user keys found." }
-
-      if fallback = fallback_key
-        File.write("#{file}.tmp", fallback)
-        Log.warn { "Using fallback key: #{fallback.inspect}" }
-      else
-        Log.warn { "Will not update." }
+    if incomplete?
+      if with_readable_cache { true }
+        Log.warn { "keeping cached #{file}" }
         return
       end
+
+      # An empty cache records that upstream definitively granted no access.
+      return if lines.empty?
+
+      Log.warn { "no cache to fall back on, writing a partial #{file}" }
     end
 
-    File.rename("#{file}.tmp", file)
+    write_keys(lines)
+  end
+
+  # Write to a temporary file and rename, so readers only ever see a complete
+  # file. A failed write leaves no partial file behind.
+  def write_keys(lines : Array(String))
+    require_trusted_directory
+    tmp = sidecar("tmp")
+
+    begin
+      File.delete?(tmp)
+      File.open(tmp, "w", perm: 0o600) do |fd|
+        lines.each { |line| fd.puts(line) }
+        fd.chmod(0o644)
+        fd.fsync
+      end
+
+      File.rename(tmp, file)
+      File.open(dir, &.fsync)
+    ensure
+      File.delete?(tmp)
+    end
+  end
+
+  def output(io : IO = STDOUT) : Bool
+    if cache = read_cache
+      io << cache
+      return true
+    end
+
+    if fallback = fallback_key
+      Log.warn { "No readable cache at #{file}, serving the fallback key" }
+      io.puts fallback
+      return true
+    end
+
+    false
+  end
+
+  private def read_cache : String?
+    with_readable_cache { |cache| cache.gets_to_end }
+  end
+
+  private def with_readable_cache(&)
+    require_trusted_directory
+    cache = open_descriptor(file, LibC::O_RDONLY | LibC::O_NOFOLLOW)
+    begin
+      info = cache.info
+      unless info.file? && info.owner_id.in?("0", LibC.geteuid.to_s) &&
+             !info.permissions.group_write? && !info.permissions.other_write?
+        raise IO::Error.new("expected a regular file owned by root or the effective user with group and other writes disabled")
+      end
+      yield cache, info
+    ensure
+      cache.close
+    end
+  rescue File::NotFoundError
+    nil
+  rescue ex : IO::Error
+    Log.warn { "Cannot read cache #{file}: #{ex.message}" }
+    nil
+  end
+
+  private def open_descriptor(path, flags, permissions = 0)
+    name = path.to_s.check_no_null_byte
+    fd = LibC.open(name, flags | LibC::O_NONBLOCK | LibC::O_CLOEXEC, permissions)
+    raise File::Error.from_errno("Cannot open file", file: name) if fd == -1
+
+    IO::FileDescriptor.new(handle: fd)
+  end
+
+  def self.read_file(file)
+    File.read(file).strip
   rescue ex
-    Log.error(exception: ex) { "Updating keys" }
+    Log.error { "reading file #{file}: #{ex.message}" }
+    nil
   end
 
-  def output
-    return unless File.file?(file)
-
-    # File is already filtered to contain only keys for this Unix user
-    puts File.read(file)
+  # Login names form a single cache path component.
+  def self.valid_login_name?(value)
+    !value.empty? && !value.starts_with?('.') && !value.includes?('/') && !value.includes?('\0')
   end
-end
-
-def read_file(file)
-  File.read(file).strip
-rescue ex
-  Log.error(exception: ex) { "reading file #{file}" }
-  nil
 end
