@@ -178,6 +178,26 @@
             ''
           );
 
+        rawOptionsDoc =
+          (pkgs.nixosOptionsDoc {
+            options = moduleOptions;
+            # The stable declaration URL keeps the generated document independent
+            # of the flake source hash, which includes docs/options.md.
+            transformOptions = option:
+              option
+              // {
+                declarations = [
+                  {
+                    name = "flake.nix";
+                    url = "https://github.com/input-output-hk/auth-keys-hub/blob/main/flake.nix";
+                  }
+                ];
+              };
+          })
+          .optionsCommonMark;
+        optionsDoc = pkgs.runCommand "auth-keys-hub-options.md" {} ''
+          awk 'NF { printf "%s", blanks; blanks = ""; print; next } { blanks = blanks $0 "\n" }' ${rawOptionsDoc} > "$out"
+        '';
       in {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
@@ -199,6 +219,9 @@
 
         packages = {
           default = config.packages.auth-keys-hub;
+
+          # `just docs` installs this over docs/options.md.
+          options-doc = optionsDoc;
 
           auth-keys-hub = pkgs.crystal.buildCrystalPackage rec {
             inherit version;
@@ -289,6 +312,16 @@
 
               test -e "$dir/.authorized_keys_testuser.failed" \
                 || { echo "the failure was not remembered for the next attempt" >&2; exit 1; }
+            '';
+
+            # Compare the committed reference with the current module options.
+            options-doc = pkgs.runCommand "auth-keys-hub-options-doc" {} ''
+              if ! diff -u ${./docs/options.md} ${optionsDoc}; then
+                echo >&2
+                echo "docs/options.md no longer matches the module options; run: just docs" >&2
+                exit 1
+              fi
+              touch $out
             '';
 
             time-spans = let

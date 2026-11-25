@@ -11,3 +11,7 @@ check:
 
 fmt:
   nix fmt
+
+# Regenerate docs/options.md after changing module options
+docs:
+  install -m644 "$(nix build .#options-doc --no-link --print-out-paths)" docs/options.md
