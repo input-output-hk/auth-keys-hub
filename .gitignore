@@ -1,3 +1,7 @@
 /target
 /treefmt.toml
 /.direnv
+/docs/plans
+/.beads
+/.claude
+/tmp

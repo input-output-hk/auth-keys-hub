@@ -6,6 +6,14 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     inclusive.url = "github:input-output-hk/nix-inclusive";
     treefmt-nix.url = "github:numtide/treefmt-nix";
+
+    # Only used by the darwin-module evaluation check, which runs on Linux.
+    # nix-darwin hard-throws unless its release branch matches nixpkgs', so
+    # this has to be bumped together with the nixpkgs input.
+    nix-darwin = {
+      url = "github:nix-darwin/nix-darwin/master";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = inputs:
@@ -33,7 +41,8 @@
             just
             pkg-config
             openssl
-            pcre
+            openssh
+            pcre2
           ];
 
           shellHook = ''
@@ -71,72 +80,74 @@
           };
         };
 
-        checks = {
-          # Verify the package builds successfully
-          build = config.packages.auth-keys-hub;
+        checks =
+          {
+            # Verify the package builds successfully
+            build = config.packages.auth-keys-hub;
 
-          # Test version output matches expected version
-          version-check = pkgs.runCommand "auth-keys-hub-version-check" {} ''
-            VERSION=$(${config.packages.auth-keys-hub}/bin/auth-keys-hub --version)
-            echo "Version output: $VERSION"
-            if echo "$VERSION" | grep -q "0.1.0"; then
-              echo "Version check passed"
-              touch $out
-            else
-              echo "Version check failed: expected 0.1.0"
-              exit 1
-            fi
-          '';
+            # Test version output matches expected version
+            version-check = pkgs.runCommand "auth-keys-hub-version-check" {} ''
+              VERSION=$(${config.packages.auth-keys-hub}/bin/auth-keys-hub --version)
+              echo "Version output: $VERSION"
+              if echo "$VERSION" | grep -q "0.1.0"; then
+                echo "Version check passed"
+                touch $out
+              else
+                echo "Version check failed: expected 0.1.0"
+                exit 1
+              fi
+            '';
 
-          # Verify help text has proper spelling (typo fix)
-          help-text = pkgs.runCommand "auth-keys-hub-help-text" {} ''
-            HELP=$(${config.packages.auth-keys-hub}/bin/auth-keys-hub --help)
-            echo "$HELP"
-            if echo "$HELP" | grep -q "Directory for storing temporary files"; then
-              echo "Help text check passed"
-              touch $out
-            else
-              echo "Help text check failed: 'temporary' not found"
-              exit 1
-            fi
-          '';
+            # Verify help text has proper spelling (typo fix)
+            help-text = pkgs.runCommand "auth-keys-hub-help-text" {} ''
+              HELP=$(${config.packages.auth-keys-hub}/bin/auth-keys-hub --help)
+              echo "$HELP"
+              if echo "$HELP" | grep -q "Directory for storing temporary files"; then
+                echo "Help text check passed"
+                touch $out
+              else
+                echo "Help text check failed: 'temporary' not found"
+                exit 1
+              fi
+            '';
 
-          # Test graceful handling of empty users (File.delete? fix)
-          empty-user-test = pkgs.runCommand "auth-keys-hub-empty-user" {} ''
-            mkdir -p $TMPDIR/test-dir
-            # This should not crash even with non-existent user
-            ${config.packages.auth-keys-hub}/bin/auth-keys-hub \
-              --ttl 0s \
-              --dir $TMPDIR/test-dir \
-              --github-users nobody123456789xyz \
-              --user testuser || true
-            # If we got here without crashing, test passed
-            echo "Empty user test passed"
-            touch $out
-          '';
-
-          # Run Crystal unit tests
-          crystal-tests =
-            pkgs.runCommand "auth-keys-hub-crystal-tests" {
-              nativeBuildInputs = [
-                pkgs.crystal
-                pkgs.pkg-config
-              ];
-              buildInputs = [pkgs.openssl];
-            } ''
-              cp -r ${./.}/* .
-              chmod -R +w .
-              crystal spec
+            # Test graceful handling of empty users (File.delete? fix)
+            empty-user-test = pkgs.runCommand "auth-keys-hub-empty-user" {} ''
+              mkdir -p $TMPDIR/test-dir
+              # This should not crash even with non-existent user
+              ${config.packages.auth-keys-hub}/bin/auth-keys-hub \
+                --ttl 0s \
+                --dir $TMPDIR/test-dir \
+                --github-users nobody123456789xyz \
+                --user testuser || true
+              # If we got here without crashing, test passed
+              echo "Empty user test passed"
               touch $out
             '';
 
-          # NixOS integration test with mock GitHub/GitLab servers
-          nixos-integration = import ./nixosTests/auth-keys-hub.nix {
-            inherit pkgs;
-            inherit (config.packages) auth-keys-hub;
-            nixosModule = inputs.self.nixosModules.auth-keys-hub;
+            # Run Crystal unit tests
+            crystal-tests =
+              pkgs.runCommand "auth-keys-hub-crystal-tests" {
+                nativeBuildInputs = [
+                  pkgs.crystal
+                  pkgs.pkg-config
+                ];
+                buildInputs = [pkgs.openssl];
+              } ''
+                cp -r ${./.}/* .
+                chmod -R +w .
+                crystal spec
+                touch $out
+              '';
+          }
+          // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # NixOS integration test with mock GitHub/GitLab servers
+            nixos-integration = import ./nixosTests/auth-keys-hub.nix {
+              inherit pkgs;
+              inherit (config.packages) auth-keys-hub;
+              nixosModule = inputs.self.nixosModules.auth-keys-hub;
+            };
           };
-        };
 
         treefmt = {
           programs.alejandra.enable = true;
@@ -321,8 +332,9 @@
         hydraJobs =
           builtins.mapAttrs
           (
-            system: v: let
-              jobs = removeAttrs v ["default"];
+            system: packages: let
+              # Hydra's required job includes the package and every check.
+              jobs = removeAttrs packages ["default"] // config.checks.${system};
             in
               jobs
               // {
