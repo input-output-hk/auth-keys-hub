@@ -91,7 +91,7 @@ in
 
         programs.auth-keys-hub = {
           enable = true;
-          package = auth-keys-hub;
+          acknowledgeLockoutRisk = true;
           ttl = "10s";
           dataDir = "/var/lib/auth-keys-hub";
 
