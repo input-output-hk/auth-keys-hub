@@ -1,6 +1,5 @@
 require "spec"
-require "file_utils"
-require "../src/auth-keys-hub"
+require "./spec_helper"
 
 describe "parse_time_span" do
   it "parses hours correctly" do
@@ -75,9 +74,7 @@ describe AuthKeysHub do
     end
 
     it "returns true when file is older than ttl" do
-      test_dir = Path.new("/tmp/test-akh-#{Random.rand(10000)}")
-      Dir.mkdir_p(test_dir)
-      begin
+      with_tempdir do |test_dir|
         akh = AuthKeysHub.new
         akh.dir = test_dir
         akh.ttl = Time::Span.new(seconds: 1)
@@ -86,8 +83,6 @@ describe AuthKeysHub do
         sleep 2.seconds
 
         akh.outdated?.should be_true
-      ensure
-        FileUtils.rm_rf(test_dir)
       end
     end
   end

@@ -31,7 +31,10 @@
         inputs',
         system,
         ...
-      }: {
+      }: let
+        # Single source of truth for the application version.
+        version = "0.1.0";
+      in {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             crystal
@@ -54,10 +57,14 @@
           default = config.packages.auth-keys-hub;
 
           auth-keys-hub = pkgs.crystal.buildCrystalPackage rec {
-            version = "0.1.0";
+            inherit version;
             pname = "auth-keys-hub";
             format = "crystal";
-            src = inputs.inclusive.lib.inclusive ./. [src/auth-keys-hub.cr];
+            src = inputs.inclusive.lib.inclusive ./. [src/auth-keys-hub.cr src/auth-keys-hub/core.cr];
+
+            # Injected into the binary at compile time via the `env` macro,
+            # keeping the flake the single source of truth for the version.
+            AUTH_KEYS_HUB_VERSION = version;
 
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -89,11 +96,11 @@
             version-check = pkgs.runCommand "auth-keys-hub-version-check" {} ''
               VERSION=$(${config.packages.auth-keys-hub}/bin/auth-keys-hub --version)
               echo "Version output: $VERSION"
-              if echo "$VERSION" | grep -q "0.1.0"; then
+              if echo "$VERSION" | grep -Fqx "auth-keys-hub ${version}"; then
                 echo "Version check passed"
                 touch $out
               else
-                echo "Version check failed: expected 0.1.0"
+                echo "Version check failed: expected ${version}"
                 exit 1
               fi
             '';
