@@ -1,428 +1,269 @@
-require "http/client"
-require "json"
-require "log"
 require "option_parser"
-require "uri"
-require "time"
+require "./auth-keys-hub/core"
 
-def parse_time_span(input)
-  match = /^((?<d>\d+)d)?((?<h>\d+)h)?((?<m>\d+)m)?((?<s>\d+)s)?$/.match(input)
-  raise "invalid timespan" unless match
-  Time::Span.new(
-    days: match["d"]?.try &.to_i || 0,
-    hours: match["h"]?.try &.to_i || 0,
-    minutes: match["m"]?.try &.to_i || 0,
-    seconds: match["s"]?.try &.to_i || 0,
-  )
-end
-
-struct AuthKeysHub
-  struct GitlabUserKey
-    include JSON::Serializable
-
-    property title : String
-    property key : String
-    property usage_type : String
-    property expires_at : Time?
-
-    def viable?
-      if expires_at = self.expires_at
-        expires_at > Time.utc
-      else
-        true
-      end
-    end
-  end
-
-  struct GitlabUser
-    include JSON::Serializable
-
-    @[JSON::Field(key: "username")]
-    property username : String
-
-    def initialize(@username)
-    end
-
-    def to_s
-      username
-    end
-
-    def <=>(other)
-      to_s <=> other.to_s
-    end
-
-    # fetch keys from gitlab
-    def keys(config, channel) : Array(String)
-      base_uri = config.parse_gitlab_uri
-      client = HTTP::Client.new(uri: base_uri)
-      client.read_timeout = 5.seconds
-      response = client.get("/api/v4/users/#{username}/keys")
-      unless response.status == HTTP::Status::OK
-        Log.warn { "Response for gitlab user #{username} was not OK" }
-        return [] of String
-      end
-      Array(GitlabUserKey).from_json(response.body).select(&.viable?).compact.map { |key|
-        "#{key.key} #{username}"
-      }
-    end
-  end
-
-  struct GitHubUser
-    include JSON::Serializable
-
-    @[JSON::Field(key: "login")]
-    property login : String
-
-    def initialize(@login)
-    end
-
-    def to_s
-      login
-    end
-
-    def <=>(other)
-      to_s <=> other.to_s
-    end
-
-    def keys(config, channel) : Array(String)
-      base_uri = config.parse_github_uri
-      client = HTTP::Client.new(uri: base_uri)
-      client.connect_timeout = 5.seconds
-      client.write_timeout = 5.seconds
-      client.read_timeout = 5.seconds
-      response = client.get("/#{login}.keys")
-      unless response.status == HTTP::Status::OK
-        Log.warn { "Response for github user #{login} was not OK" }
-        return [] of String
-      end
-      (response.body.split("\n") - [""]).map { |line| "#{line} #{login}" }
-    end
-  end
-
-  alias User = GitHubUser | GitlabUser
-
-  property fallback_key : String?
-  property login_user : String?
-  property users = [] of User
-  property dir = Path.new("/tmp")
-
-  property github_host = "github.com"
-  property github_users = [] of String
-  property github_teams = [] of String
-  property github_token : String?
-
-  property gitlab_host = "gitlab.com"
-  property gitlab_users = [] of String
-  property gitlab_token : String?
-  property gitlab_groups = [] of String
-
-  property force = false
-  property ttl = Time::Span.new(hours: 1)
-
-  # Parse GitHub host, supporting both bare hostnames and full URLs
-  def parse_github_uri : URI
-    if github_host.includes?("://")
-      URI.parse(github_host)
+module Crystal::System::FileDescriptor
+  def self.from_stdio(fd)
+    # Crystal normally changes the status flags on inherited pipes. Any of
+    # the three standard streams can share an open file description with stderr.
+    io = IO::FileDescriptor.new(handle: fd)
+    if !io.closed? && io.tty?
+      io.sync = true
     else
-      URI.parse("https://#{github_host}")
+      io.flush_on_newline = true
     end
-  end
-
-  # Parse GitLab host, supporting both bare hostnames and full URLs
-  def parse_gitlab_uri : URI
-    if gitlab_host.includes?("://")
-      URI.parse(gitlab_host)
-    else
-      URI.parse("https://#{gitlab_host}")
-    end
-  end
-
-  def file
-    if login_user
-      dir / "authorized_keys_#{login_user}"
-    else
-      dir / "authorized_keys"
-    end
-  end
-
-  def github_teams_configured?
-    github_teams.any? && github_token
-  end
-
-  def gitlab_groups_configured?
-    gitlab_groups.any? && gitlab_token
-  end
-
-  def allowed_for_user?(name)
-    login_user ? name == login_user : true
-  end
-
-  def outdated?
-    info = File.info?(file)
-    return true unless info
-    (Time.utc - info.modification_time) > ttl
-  end
-
-  def update
-    File.delete?(file) if force
-    return unless outdated?
-
-    update_users(github_users, GitHubUser)
-    update_github_teams if github_teams_configured?
-
-    update_users(gitlab_users, GitlabUser)
-    update_gitlab_groups if gitlab_groups_configured?
-
-    update_keys
-  end
-
-  def update_users(list, klass)
-    self.users += list.map { |s|
-      parts = s.strip.split(":")
-      case parts.size
-      when 1
-        klass.new(parts[0])
-      when 2
-        klass.new(parts[0]) if allowed_for_user?(parts[1])
-      end
-    }.compact
-  end
-
-  def update_github_teams
-    github_teams.each { |org_team|
-      org, team = org_team.split("/")
-      parts = team.split(":")
-      if parts.size == 2
-        update_github_team(org, parts[0]) if allowed_for_user?(parts[1])
-      else
-        update_github_team(org, team)
-      end
-    }
-  end
-
-  def update_github_team(org, team)
-    params = URI::Params.encode({"per_page" => "100", "page" => "1"})
-    base_uri = parse_github_uri
-    api_host = base_uri.scheme == "https" && base_uri.host == "github.com" ? "api.github.com" : base_uri.host.not_nil!
-    uri = URI.new(base_uri.scheme, api_host, base_uri.port, "/orgs/#{org}/teams/#{team}/members", params)
-
-    client = HTTP::Client.new(uri: uri)
-    client.read_timeout = 5.seconds
-    client.before_request do |request|
-      request.headers = HTTP::Headers{
-        "Accept"               => "application/vnd.github+json",
-        "Accept-Encoding"      => "gzip, deflate",
-        "Authorization"        => "bearer #{github_token}",
-        "Host"                 => uri.host.not_nil!,
-        "User-Agent"           => "auth-keys-hub",
-        "X-GitHub-Api-Version" => "2022-11-28",
-      }
-    end
-
-    update_github_team_page(client, uri)
-  end
-
-  def update_github_team_page(client, uri)
-    response = client.get(uri.request_target)
-    unless response.status == HTTP::Status::OK
-      Log.warn { "Response for #{uri.request_target} was not OK" }
-      return
-    end
-    users.concat Array(GitHubUser).from_json(response.body)
-
-    case response.headers["Link"]?
-    when /<(?<url>[^>]+)>; rel="next"/
-      update_github_team_page(client, URI.parse($~.try(&.["url"])))
-    end
-  rescue ex
-    Log.error(exception: ex) do
-      if response
-        response.inspect
-      else
-        "Failed to fetch #{uri}"
-      end
-    end
-  end
-
-  def update_gitlab_groups
-    gitlab_groups.each { |group|
-      parts = group.split(":")
-      if parts.size == 2
-        update_gitlab_group(parts[0]) if allowed_for_user?(parts[1])
-      else
-        update_gitlab_group(group)
-      end
-    }
-  end
-
-  def update_gitlab_group(group)
-    base_uri = parse_gitlab_uri
-    uri = URI.new(base_uri.scheme, base_uri.host, base_uri.port, "/api/v4/groups/#{group}/members/all")
-
-    client = HTTP::Client.new(uri: uri)
-    client.read_timeout = 5.seconds
-    client.before_request do |request|
-      request.headers["PRIVATE-TOKEN"] = gitlab_token.not_nil!
-    end
-
-    update_gitlab_group_page(client, uri)
-  end
-
-  def update_gitlab_group_page(client, uri, page = 1)
-    params = URI::Params.encode({"per_page" => "100", "page" => page.to_s, "state" => "active"})
-    uri.query = params
-    response = client.get(uri.request_target)
-    unless response.status == HTTP::Status::OK
-      Log.warn { "Response from #{uri.request_target} was not OK" }
-      return
-    end
-
-    users.concat Array(GitlabUser).from_json(response.body)
-
-    if (next_page = response.headers["x-next-page"]?) && next_page != ""
-      update_gitlab_group_page(client, uri, next_page.to_i)
-    end
-  rescue ex
-    Log.error(exception: ex) do
-      if response
-        response.inspect
-      else
-        "Failed to fetch #{uri}"
-      end
-    end
-  end
-
-  def parallel_keys(channel, user)
-    result = user.keys(self, channel)
-  rescue ex
-    Log.error(exception: ex) { "Failed to fetch key for #{user}" }
-  ensure
-    if result
-      channel.send(result)
-    elsif ex
-      channel.send(ex)
-    end
-  end
-
-  def update_keys
-    users.sort!
-    users.uniq!
-
-    if users.empty?
-      Log.debug { "No users matching this login name" }
-      File.delete?(file)
-      return
-    end
-
-    Log.debug { "Updating #{file} file for #{users.inspect}" }
-
-    channel = Channel(Array(String) | Exception).new
-
-    users.each do |user|
-      spawn parallel_keys(channel, user), name: user.inspect
-    end
-
-    success = 0
-
-    File.open("#{file}.tmp", "w+") do |fd|
-      users.each do |user|
-        case recv = channel.receive
-        in Array(String)
-          recv.each do |line|
-            success += 1
-            fd.puts(line)
-          end
-        in Exception
-          Log.error(exception: recv) { "Updating keys for #{user}" }
-        end
-      end
-    end
-
-    channel.close
-
-    if success == 0
-      Log.warn { "No user keys found." }
-
-      if fallback = fallback_key
-        File.write("#{file}.tmp", fallback)
-        Log.warn { "Using fallback key: #{fallback.inspect}" }
-      else
-        Log.warn { "Will not update." }
-        return
-      end
-    end
-
-    File.rename("#{file}.tmp", file)
-  rescue ex
-    Log.error(exception: ex) { "Updating keys" }
-  end
-
-  def output
-    return unless File.file?(file)
-
-    # File is already filtered to contain only keys for this Unix user
-    puts File.read(file)
+    io
   end
 end
 
-def read_file(file)
-  File.read(file).strip
-rescue ex
-  Log.error(exception: ex) { "reading file #{file}" }
-  nil
+lib DiagnosticPoll
+  POLLOUT = 0x0004
+
+  struct Descriptor
+    fd : LibC::Int
+    events : LibC::Short
+    revents : LibC::Short
+  end
+
+  {% if flag?(:linux) %}
+    alias DescriptorCount = LibC::ULong
+  {% else %}
+    alias DescriptorCount = LibC::UInt
+  {% end %}
+
+  fun poll(descriptors : Descriptor*, count : DescriptorCount, timeout : LibC::Int) : LibC::Int
 end
+
+# Injected at build time from the flake's single version source.
+# Falls back to "dev" for local/spec builds where the env var is unset.
+VERSION = {{ env("AUTH_KEYS_HUB_VERSION") || "dev" }}
 
 # Ensure no errors go to stdout.
 # When wrapped by a custom script in sshd's `AuthorizedKeysCommand`,
 # the user must be able to suppress all log messages by redirecting stderr.
-Log.setup_from_env(
-  default_level: :debug,
-  backend: Log::IOBackend.new(io: STDERR, dispatcher: Log::DispatchMode::Sync),
-)
+log_level = Log::Severity::Info
 
-akh = AuthKeysHub.new
+def required_flag(flag, value)
+  value || raise ArgumentError.new("missing required flag #{flag}")
+end
 
-OptionParser.parse do |parser|
-  parser.banner = "Usage: auth-keys-hub [arguments]"
+def positive_integer(flag, value, limit : Int) : Int64
+  number = value.to_i64?
+  return number if number && number > 0 && number <= limit
 
-  parser.on("--github-host=HOST", "GitHub Host (e.g. github.com)") { |value| akh.github_host = value }
-  parser.on("--github-teams=TEAMS", "GitHub team names, including organization name, comma separated (e.g. acme/ops) ") { |value| akh.github_teams = value.split(",").map(&.strip) }
-  parser.on("--github-token-file=PATH", "File containing the GitHub token") { |value| akh.github_token = read_file(value) }
-  parser.on("--github-users=NAMES", "GitHub user names, comma separated") { |value| akh.github_users = value.split(",") }
+  raise ArgumentError.new("#{flag} expects a positive integer no greater than #{limit}, got #{value.inspect}")
+end
 
-  parser.on("--gitlab-groups=TEAMS", "GitLab group or project names, comma separated") { |value| akh.gitlab_groups = value.split(",").map(&.strip) }
-  parser.on("--gitlab-host=HOST", "GitLab Host (e.g. gitlab.com)") { |value| akh.gitlab_host = value }
-  parser.on("--gitlab-token-file=PATH", "File containing the GitLab token") { |value| akh.gitlab_token = read_file(value) }
-  parser.on("--gitlab-users=NAMES", "GitLab user names, comma separated") { |value| akh.gitlab_users = value.split(",") }
+class CommandLog < Log::IOBackend
+  @lock = Channel(Nil).new(1)
+  @file_error_reported = false
+  @command = Fiber.current
 
-  parser.on("--dir=PATH", "Directory for storing temporary files") { |value| akh.dir = Path.new(value) }
-  parser.on("--fallback=KEY", "Key used in case of failure") { |value| akh.fallback_key = value }
-  parser.on("--ttl=TIMESPAN", "Interval before refresh (e.g. 1d2h3h4s)") { |value| akh.ttl = parse_time_span(value) }
-  parser.on("--user=LOGINNAME", "User requested by SSH connection") { |value| akh.login_user = value }
+  def initialize(@file : IO::FileDescriptor?, @path : Path)
+    super(io: STDERR, dispatcher: Log::DispatchMode::Direct)
+  end
 
-  parser.on("--version", "Show only version information") { puts "auth-keys-hub 0.1.0"; exit }
-  parser.on("--force", "Delete cached files first") { akh.force = true }
-  parser.on("--debug", "Some logging useful for debugging") { Log.setup(Log::Severity::Debug) }
-  parser.on("-h", "--help", "Show this help") { puts parser; exit }
+  def write(entry : Log::Entry) : Nil
+    line = String.build do |buffer|
+      formatter.format(entry, buffer)
+      buffer.puts
+    end
+    write_stderr(line)
+    return unless file = @file
 
-  parser.invalid_option do |flag|
-    STDERR.puts "ERROR: #{flag} is not a valid option."
-    STDERR.puts parser
-    exit 1
+    serving = Fiber.current.same?(@command)
+    if serving
+      select
+      when @lock.send(nil)
+      else
+        return
+      end
+    else
+      @lock.send(nil)
+    end
+
+    begin
+      return if @file_error_reported
+
+      if serving
+        if LibC.write(file.fd, line.to_unsafe, line.bytesize) < 0
+          error = Errno.value
+          unless error.in?(Errno::EAGAIN, Errno::EWOULDBLOCK, Errno::EINTR)
+            raise IO::Error.from_errno("log write failed")
+          end
+        end
+      else
+        file << line
+        file.flush
+      end
+    rescue ex : IO::Error
+      @file_error_reported = true
+      write_stderr("Cannot write to #{@path}, logging to stderr only: #{ex.message}\n")
+    ensure
+      @lock.receive
+    end
+  end
+
+  private def write_stderr(line : String) : Nil
+    return if STDERR.closed?
+
+    descriptor = DiagnosticPoll::Descriptor.new(fd: STDERR.fd, events: DiagnosticPoll::POLLOUT)
+    offset = 0
+    while offset < line.bytesize
+      return unless DiagnosticPoll.poll(pointerof(descriptor), 1, 0) == 1 &&
+                    descriptor.revents == DiagnosticPoll::POLLOUT
+
+      # Keep each write within the POSIX minimum PIPE_BUF, even for long messages.
+      written = LibC.write(descriptor.fd, line.to_unsafe + offset, Math.min(line.bytesize - offset, 512))
+      return if written <= 0
+
+      offset += written
+    end
   end
 end
 
-File.open(akh.dir / "log", "a") do |log|
-  Log.setup_from_env(
-    default_level: :debug,
-    backend: Log::IOBackend.new(io: IO::MultiWriter.new(STDERR, log), dispatcher: Log::DispatchMode::Sync),
-  )
+def refresh_before_deadline(hub : AuthKeysHub)
+  budget_seconds = hub.timeout.to_i.to_i128 * hub.max_attempts
+  return if budget_seconds == 0
 
-  begin
-    akh.update
+  display_path = hub.file
+  started = Time.instant
+  result = Channel(Exception?).new(1)
+  refresh = hub
+
+  # Children of an isolated context otherwise spawn in the command's context.
+  key_fetches = Fiber::ExecutionContext::Concurrent.new("upstream key fetches")
+  Fiber::ExecutionContext::Isolated.new("refresh", spawn_context: key_fetches) do
+    refresh.refresh
+    result.send(nil)
   rescue ex
-    Log.error(exception: ex) { "Failed to update #{akh.file}" }
+    result.send(ex)
   end
 
-  akh.output
+  loop do
+    elapsed = Time.instant - started
+    remaining_ns = (budget_seconds - elapsed.to_i) * 1_000_000_000 - elapsed.nanoseconds
+    break if remaining_ns <= 0
+
+    # Keep each timer within the signed millisecond range of the OS poller.
+    wait = Math.min(remaining_ns, Int32::MAX.to_i64 * 1_000_000).to_i64.nanoseconds
+    select
+    when ex = result.receive
+      raise ex if ex
+      return
+    when timeout(wait)
+    end
+  end
+
+  hub.expire_refresh(display_path)
+  Log.warn { "Refresh deadline exceeded after #{budget_seconds}s for #{display_path}" }
 end
+
+github_host : String? = nil
+gitlab_host : String? = nil
+ttl : Time::Span? = nil
+retry_cooldown : Time::Span? = nil
+timeout : Time::Span? = nil
+max_attempts : Int32? = nil
+log_max_bytes : Int64? = nil
+
+github_teams = [] of String
+github_users = [] of String
+github_token_file : String? = nil
+gitlab_groups = [] of String
+gitlab_users = [] of String
+gitlab_token_file : String? = nil
+dir : Path? = nil
+ssh_keygen : String? = nil
+fallback_key : String? = nil
+login_name : String? = nil
+force = false
+
+begin
+  OptionParser.parse do |parser|
+    parser.banner = "Usage: auth-keys-hub [arguments]"
+
+    parser.on("--github-host=HOST", "GitHub Host (e.g. github.com)") { |value| github_host = value }
+    parser.on("--github-teams=TEAMS", "GitHub team names, including organization name, comma separated (e.g. acme/ops) ") { |value| github_teams = value.split(",") }
+    parser.on("--github-token-file=PATH", "File containing the GitHub token") { |value| github_token_file = value }
+    parser.on("--github-users=NAMES", "GitHub user names, comma separated") { |value| github_users = value.split(",") }
+
+    parser.on("--gitlab-groups=GROUPS", "GitLab group paths, including nested groups, comma separated") { |value| gitlab_groups = value.split(",") }
+    parser.on("--gitlab-host=HOST", "GitLab Host (e.g. gitlab.com)") { |value| gitlab_host = value }
+    parser.on("--gitlab-token-file=PATH", "File containing the GitLab token") { |value| gitlab_token_file = value }
+    parser.on("--gitlab-users=NAMES", "GitLab user names, comma separated") { |value| gitlab_users = value.split(",") }
+
+    parser.on("--dir=PATH", "Directory for storing cache and log files") { |value| dir = Path.new(value) }
+    parser.on("--ssh-keygen=PATH", "Absolute path to OpenSSH ssh-keygen") { |value| ssh_keygen = value }
+    parser.on("--fallback=KEY", "Key served when no cache is readable") { |value|
+      abort "ERROR: --fallback expects a non-empty key, got #{value.inspect}" if value.empty?
+      fallback_key = value
+    }
+    parser.on("--ttl=TIMESPAN", "Interval before refresh (e.g. 1d2h3m4s)") { |value| ttl = AuthKeysHub.parse_time_span(value) }
+    parser.on("--retry-cooldown=TIMESPAN", "Wait this long before retrying after an incomplete refresh (e.g. 1m)") { |value| retry_cooldown = AuthKeysHub.parse_time_span(value) }
+    parser.on("--timeout=TIMESPAN", "HTTP socket timeout (e.g. 5s, 10s). Multiply by --max-attempts for the total refresh budget, including lock wait.") { |value| timeout = AuthKeysHub.parse_time_span(value) }
+    parser.on("--max-attempts=COUNT", "HTTP request attempts before giving up") { |value| max_attempts = positive_integer("--max-attempts", value, Int32::MAX).to_i32 }
+    parser.on("--log-max-bytes=BYTES", "Rotate the log file once it reaches this size") { |value| log_max_bytes = positive_integer("--log-max-bytes", value, Int64::MAX) }
+    parser.on("--user=LOGINNAME", "Login name requested by sshd") { |value| login_name = value }
+
+    parser.on("--version", "Show only version information") { puts "auth-keys-hub #{VERSION}"; exit }
+    parser.on("--force", "Refresh even when the cache is still within its TTL") { force = true }
+    parser.on("--debug", "Some logging useful for debugging") { log_level = Log::Severity::Debug }
+    parser.on("-h", "--help", "Show this help") { puts parser; exit }
+
+    parser.invalid_option do |flag|
+      STDERR.puts "ERROR: #{flag} is not a valid option."
+      STDERR.puts parser
+      exit 1
+    end
+  end
+
+  akh = AuthKeysHub.new(
+    dir: required_flag("--dir", dir),
+    ssh_keygen: required_flag("--ssh-keygen", ssh_keygen),
+    github_host: required_flag("--github-host", github_host),
+    gitlab_host: required_flag("--gitlab-host", gitlab_host),
+    ttl: required_flag("--ttl", ttl),
+    retry_cooldown: required_flag("--retry-cooldown", retry_cooldown),
+    timeout: required_flag("--timeout", timeout),
+    max_attempts: required_flag("--max-attempts", max_attempts),
+    log_max_bytes: required_flag("--log-max-bytes", log_max_bytes),
+  )
+rescue ex : ArgumentError | OverflowError | OptionParser::Exception
+  abort "ERROR: #{ex.message}"
+end
+
+akh.github_teams = github_teams
+akh.github_users = github_users
+akh.github_token_file = github_token_file
+akh.gitlab_groups = gitlab_groups
+akh.gitlab_users = gitlab_users
+akh.gitlab_token_file = gitlab_token_file
+akh.fallback_key = fallback_key
+akh.force = force
+
+Log.setup_from_env(default_level: log_level, backend: CommandLog.new(nil, akh.log_file))
+directory_ready = begin
+  akh.prepare_directory
+  true
+rescue ex
+  Log.error { "Could not prepare cache directory #{akh.dir}: #{ex.message}" }
+  false
+end
+log = akh.open_log_file if directory_ready
+Log.setup_from_env(default_level: log_level, backend: CommandLog.new(log, akh.log_file))
+
+begin
+  akh.login_name = login_name
+  if directory_ready
+    begin
+      refresh_before_deadline(akh)
+    rescue ex
+      Log.error(exception: ex) { "Could not refresh #{akh.file}" }
+    end
+  end
+  served = akh.output
+rescue ex : ArgumentError
+  Log.error { ex.message }
+  served = false
+end
+exit 1 unless served
