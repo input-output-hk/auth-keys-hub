@@ -79,7 +79,7 @@ describe AuthKeysHub do
         akh.dir = dir
         akh.fallback_key = "fallback"
         target = dir / "readable"
-        File.write(target, "cache fixture\n", perm: 0o600)
+        write_cache(target, "cache fixture\n", perm: 0o600)
         File.symlink(target, akh.file)
 
         io = IO::Memory.new
@@ -93,7 +93,7 @@ describe AuthKeysHub do
         akh = test_hub
         akh.dir = dir
         akh.fallback_key = "fallback"
-        File.write(akh.file, "cache fixture\n")
+        write_cache(akh.file, "cache fixture\n")
 
         [0o664, 0o646].each do |mode|
           File.chmod(akh.file, mode)
@@ -108,7 +108,7 @@ describe AuthKeysHub do
       with_tempdir do |dir|
         akh = test_hub
         akh.dir = dir
-        File.write(akh.file, "cached-key\n")
+        write_cache(akh.file, "cached-key\n")
         akh.fallback_key = "fallback"
 
         [0o720, 0o702].each do |mode|
@@ -146,7 +146,7 @@ describe AuthKeysHub do
         io.to_s.should eq "fallback\n"
 
         io.clear
-        File.write(akh.file, "unreadable-key alice\n")
+        write_cache(akh.file, "unreadable-key alice\n")
         File.chmod(akh.file, 0o000)
         expect_raises(File::AccessDeniedError) { File.read(akh.file) }
         akh.output(io).should be_true
@@ -154,14 +154,38 @@ describe AuthKeysHub do
         File.chmod(akh.file, 0o600)
 
         io.clear
-        File.write(akh.file, "cached-key alice\n")
+        write_cache(akh.file, "cached-key alice\n")
         akh.output(io).should be_true
         io.to_s.should eq "cached-key alice\n"
 
         io.clear
-        File.write(akh.file, "")
+        write_cache(akh.file, "")
         akh.output(io).should be_true
         io.to_s.should be_empty
+      end
+    end
+
+    {
+      "a 0.1.x fallback-only cache" => "retired-fallback\n",
+      "an older format version"     => "# auth-keys-hub cache v0\nold-key alice\n",
+      "an empty file"               => "",
+    }.each do |problem, content|
+      it "rejects #{problem} and serves the fallback" do
+        with_tempdir do |dir|
+          akh = test_hub
+          akh.dir = dir
+          akh.ttl = 5.minutes
+          akh.fallback_key = "fallback"
+          File.write(akh.file, content)
+
+          Log.capture do |logs|
+            io = IO::Memory.new
+            akh.output(io).should be_true
+            io.to_s.should eq "fallback\n"
+            logs.check(:warn, /Cannot read cache .*expected the first line/)
+          end
+          akh.outdated?.should be_true
+        end
       end
     end
   end
@@ -270,13 +294,13 @@ describe AuthKeysHub do
       with_tempdir do |test_dir|
         akh = test_hub
         akh.dir = test_dir
-        File.write(akh.file, "old-key alice\n")
+        write_cache(akh.file, "old-key alice\n")
         tmp = (akh.dir / ".#{akh.file.basename}.tmp").to_s
         File.write(tmp, "abandoned write\n", perm: 0o600)
 
         akh.write_keys(["key-a alice", "key-b bob"])
 
-        File.read(akh.file).should eq "key-a alice\nkey-b bob\n"
+        cached_keys(akh.file).should eq "key-a alice\nkey-b bob\n"
         File.info(akh.file).permissions.value.should eq 0o644
         File.exists?(tmp).should be_false
       end
@@ -302,12 +326,12 @@ describe AuthKeysHub do
       with_tempdir do |test_dir|
         akh = test_hub
         akh.dir = test_dir
-        File.write(akh.file, "cached-key alice\n")
+        write_cache(akh.file, "cached-key alice\n")
 
         akh.mark_incomplete("could not list members of github team acme/ops")
         akh.refresh_keys
 
-        File.read(akh.file).should eq "cached-key alice\n"
+        cached_keys(akh.file).should eq "cached-key alice\n"
       end
     end
 
@@ -316,11 +340,11 @@ describe AuthKeysHub do
         akh = test_hub
         akh.dir = test_dir
         akh.ttl = 5.minutes
-        File.write(akh.file, "cached-key alice\n")
+        write_cache(akh.file, "cached-key alice\n")
 
         akh.refresh_keys
 
-        File.read(akh.file).should be_empty
+        cached_keys(akh.file).should be_empty
         akh.outdated?.should be_false
       end
     end
@@ -331,12 +355,12 @@ describe AuthKeysHub do
       with_tempdir do |dir|
         akh = test_hub
         akh.dir = dir
-        File.write(akh.file, "rejected cache\n", perm: 0o600)
+        write_cache(akh.file, "rejected cache\n", perm: 0o600)
         File.chmod(akh.file, 0o666)
 
         akh.refresh
 
-        File.read(akh.file).should be_empty
+        cached_keys(akh.file).should be_empty
         File.info(akh.file).permissions.group_write?.should be_false
       end
     end
@@ -388,7 +412,7 @@ describe AuthKeysHub do
         akh = test_hub
         akh.dir = dir
         akh.ttl = 0.seconds
-        File.write(akh.file, "")
+        write_cache(akh.file, "")
         File.touch(akh.file, Time.utc - 1.hour)
 
         finished = Channel(Exception?).new(1)
@@ -425,18 +449,18 @@ describe AuthKeysHub do
         akh.dir = test_dir
         akh.ttl = 5.minutes
         akh.retry_cooldown = 30.seconds
-        File.write(akh.file, "cached-key alice\n")
+        write_cache(akh.file, "cached-key alice\n")
         File.touch(akh.incomplete_refresh_marker)
 
         akh.refresh
 
-        File.read(akh.file).should eq "cached-key alice\n"
+        cached_keys(akh.file).should eq "cached-key alice\n"
         akh.outdated?.should be_true
 
         akh.retry_cooldown = AuthKeysHub.parse_time_span("0s")
         akh.refresh
 
-        File.read(akh.file).should be_empty
+        cached_keys(akh.file).should be_empty
         File.exists?(akh.incomplete_refresh_marker).should be_false
         akh.outdated?.should be_false
       end
@@ -558,7 +582,7 @@ describe AuthKeysHub do
         akh.dir = test_dir
         akh.ttl = Time::Span.new(seconds: 1)
 
-        File.write(akh.file, "test")
+        write_cache(akh.file, "test")
         sleep 2.seconds
 
         akh.outdated?.should be_true

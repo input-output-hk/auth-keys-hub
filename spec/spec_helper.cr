@@ -11,6 +11,18 @@ def with_tempdir(&)
   end
 end
 
+def write_cache(path, keys : String, **options)
+  File.write(path, AuthKeysHub::CACHE_HEADER + keys, **options)
+end
+
+def cached_keys(path)
+  content = File.read(path)
+  unless content.starts_with?(AuthKeysHub::CACHE_HEADER)
+    raise "expected #{path} to start with #{AuthKeysHub::CACHE_HEADER.inspect}, got #{content.inspect}"
+  end
+  content.lchop(AuthKeysHub::CACHE_HEADER)
+end
+
 def test_ssh_keygen
   Process.find_executable("ssh-keygen") || raise "ssh-keygen is required to run the specs"
 end

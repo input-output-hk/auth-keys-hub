@@ -84,8 +84,10 @@ immediately. Invocations without a readable cache wait for the lock within
 their refresh budget. Cache replacement is atomic.
 
 The command serves only regular cache files owned by root or its effective
-user, with group and other writes disabled. It rejects cache symlinks. A
-missing or rejected cache is due for refresh, subject to the retry cooldown.
+user, with group and other writes disabled. It rejects cache symlinks and any
+cache whose first line is not `# auth-keys-hub cache v1`; that line is not
+served. A missing or rejected cache is due for refresh, subject to the retry
+cooldown.
 
 **Failures.** Each HTTP request makes up to `--max-attempts` attempts, with
 no delay between them. Success and terminal responses end retries early.

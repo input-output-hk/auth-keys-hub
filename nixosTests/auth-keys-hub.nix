@@ -3,6 +3,7 @@
   auth-keys-hub,
   nixosModule,
   renderTestCliFlags,
+  cacheHeader,
 }: let
   upstreamHosts = {
     github.host = "http://github";
@@ -232,7 +233,7 @@ in
           f"{run_hub} "
           "--gitlab-users expired --user expired --force"
         )
-        sshserver.succeed(f"test -f {cache} && test ! -s {cache}")
+        sshserver.succeed(f"cmp {cache} ${cacheHeader}")
         attempt = (
           "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
           "-o UserKnownHostsFile=/dev/null -i /etc/ssh-keys/expired expired@sshserver true"
@@ -468,7 +469,7 @@ in
       with subtest("the cache owner must be root or the command user"):
         cache = "/var/lib/auth-keys-hub/authorized_keys_owner-check"
         command = f"{run_hub} --user owner-check --timeout 0s --fallback owner-fallback"
-        sshserver.succeed(f"printf 'cached-key\\n' > {cache} && chmod 0644 {cache}")
+        sshserver.succeed(f"{{ cat ${cacheHeader}; printf 'cached-key\\n'; }} > {cache} && chmod 0644 {cache}")
         keys = sshserver.succeed(command)
         assert keys.strip() == "cached-key", keys
 
@@ -533,7 +534,7 @@ in
         sshserver.succeed(f"test $({refresh_lines}) -eq 1")
         cache = "/var/lib/auth-keys-hub/authorized_keys_concurrent"
         sshserver.succeed(f"grep -q ' alice$' {cache} && grep -q ' bob$' {cache}")
-        sshserver.succeed(f"test $(wc -l < {cache}) -eq 2")
+        sshserver.succeed(f"test $(tail -n +2 {cache} | wc -l) -eq 2")
         sshserver.succeed("test ! -e /var/lib/auth-keys-hub/.authorized_keys_concurrent.tmp")
     '';
   }

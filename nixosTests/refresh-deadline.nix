@@ -3,6 +3,7 @@
   auth-keys-hub,
   requiredCliArgs,
   runCacheCheck,
+  cacheHeader,
 }: let
   stalls = pkgs.writeText "stall-refresh.c" ''
     #include <netdb.h>
@@ -80,7 +81,7 @@ in
     test "$failed" -eq 0
 
     mkdir stalled-log
-    printf 'cached key\n' > stalled-log/authorized_keys
+    { cat ${cacheHeader}; printf 'cached key\n'; } > stalled-log/authorized_keys
     touch -d '2 hours ago' stalled-log/authorized_keys
     mkfifo stalled-log/log
     (
@@ -124,7 +125,7 @@ in
         exit 1
       fi
       echo "full-diagnostics: stderr descriptor flags stayed at $after"
-      printf 'cached key\n' > stalled-log/authorized_keys
+      { cat ${cacheHeader}; printf 'cached key\n'; } > stalled-log/authorized_keys
       touch -d '2 hours ago' stalled-log/authorized_keys
     )
     rm stalled-log/.authorized_keys.failed

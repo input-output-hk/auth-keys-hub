@@ -45,6 +45,8 @@ _Avoid_: backoff, retry delay
 
 **Cache**:
 The keys last written for one **Login name**, served without contacting upstream.
+Its first line names the format version; a file without the current one is not
+a readable **Cache**.
 _Avoid_: snapshot, authorized_keys file
 
 **Empty cache**:

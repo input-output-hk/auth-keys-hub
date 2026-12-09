@@ -149,6 +149,11 @@
         # to describe their platform-dependent defaults.
         moduleOptions = (evalNixos {}).options.programs.auth-keys-hub;
 
+        # Names every value an option type got wrong, so a failing check says which.
+        unexpectedValidation = option: check: valid: invalid:
+          map (value: "${option} rejected ${builtins.toJSON value}") (lib.filter (value: !check value) valid)
+          ++ map (value: "${option} accepted ${builtins.toJSON value}") (lib.filter check invalid);
+
         renderTestCliFlags = overrides: omit:
           renderCliFlags {
             inherit lib omit;
@@ -156,6 +161,7 @@
             sshKeygen = "${pkgs.openssh}/bin/ssh-keygen";
           };
         requiredCliArgs = lib.escapeShellArgs (renderTestCliFlags {} ["dir"]);
+        cacheHeader = ./src/auth-keys-hub/cache-header;
 
         # The Linux Nix sandbox can report its root as the overflow UID.
         # Give cache checks a root owned by the build user.
@@ -227,7 +233,7 @@
             inherit version;
             pname = "auth-keys-hub";
             format = "crystal";
-            src = inputs.inclusive.lib.inclusive ./. [src/auth-keys-hub.cr src/auth-keys-hub/core.cr src/auth-keys-hub/gitlab-namespace.rules];
+            src = inputs.inclusive.lib.inclusive ./. [src/auth-keys-hub.cr src/auth-keys-hub/core.cr src/auth-keys-hub/gitlab-namespace.rules src/auth-keys-hub/cache-header];
 
             # Injected into the binary at compile time via the `env` macro,
             # keeping the flake the single source of truth for the version.
@@ -325,14 +331,10 @@
             '';
 
             time-spans = let
-              types = map (name: moduleOptions.${name}.type) ["ttl" "timeout" "retryCooldown"];
               units = ["d" "h" "m" "s"];
               valid = ["0s" "1d2h3m4s" "1d3m"] ++ map (unit: "0002147483647${unit}") units;
               invalid = ["" "30m1h" "1h1h" "1h3" "3m4d"] ++ map (unit: "2147483648${unit}") units;
-              unexpected = lib.concatMap (type:
-                map (value: "rejected ${builtins.toJSON value}") (lib.filter (value: !type.check value) valid)
-                ++ map (value: "accepted ${builtins.toJSON value}") (lib.filter type.check invalid))
-              types;
+              unexpected = lib.concatMap (name: unexpectedValidation name moduleOptions.${name}.type.check valid invalid) ["ttl" "timeout" "retryCooldown"];
             in
               assert lib.assertMsg (unexpected == []) "unexpected time span validation: ${builtins.concatStringsSep ", " unexpected}";
                 pkgs.runCommand "auth-keys-hub-time-spans" {} "echo 'Nix time span checks passed'; touch $out";
@@ -345,18 +347,19 @@
                   type.nestedTypes.elemType.check entry && ! (type.nestedTypes.elemType.check "${entry},release"))
                 entryTypes
                 validEntries;
-              gitlabUsers = moduleOptions.gitlab.users.type.nestedTypes.elemType.check;
-              gitlabGroups = moduleOptions.gitlab.groups.type.nestedTypes.elemType.check;
+              entry = path: lib.getAttrFromPath (lib.splitString "." path ++ ["type" "nestedTypes" "elemType" "check"]) moduleOptions;
               validGitlabUsers = ["_" "ops_" ".release:developer" "ops-" "ops:dev@domain"];
-              validGitlabGroups = validGitlabUsers ++ ["acme/ops_:developer"];
               invalidGitlabGroups = ["-ops" "ops." "acme.git/ops" "acme/ops.atom" "acme//ops" "ops:.dev" "ops:" "ops,dev"];
-              invalidGitlabUsers = invalidGitlabGroups ++ ["acme/ops"];
+              entryValidation =
+                unexpectedValidation "gitlab.users" (entry "gitlab.users") validGitlabUsers (invalidGitlabGroups ++ ["acme/ops"])
+                ++ unexpectedValidation "gitlab.groups" (entry "gitlab.groups") (validGitlabUsers ++ ["acme/ops_:developer"]) invalidGitlabGroups
+                ++ unexpectedValidation "github.users" (entry "github.users") ["alice" "mona-cat_octo" "mona-cat_octo:developer"] ["_octo" "mona_" "mona__octo" "mona_oc-to" "mona_octo_x" "-mona"]
+                ++ unexpectedValidation "github.teams" (entry "github.teams") ["acme/ops"] ["acme_corp/ops"];
               attempts = moduleOptions.maxAttempts.type.check;
               dataDir = moduleOptions.dataDir.type.check;
             in
               assert lib.assertMsg (lib.all (x: x) entryChecks) "expected every list entry type to reject commas";
-              assert lib.assertMsg (lib.all gitlabUsers validGitlabUsers && lib.all gitlabGroups validGitlabGroups) "rejected a valid GitLab namespace entry (e.g. ops_)";
-              assert lib.assertMsg (! (lib.any gitlabUsers invalidGitlabUsers || lib.any gitlabGroups invalidGitlabGroups)) "accepted an invalid GitLab namespace entry";
+              assert lib.assertMsg (entryValidation == []) "unexpected entry validation: ${builtins.concatStringsSep ", " entryValidation}";
               assert lib.assertMsg (attempts 2147483647 && ! (attempts 2147483648)) "expected maxAttempts to fit in Int32";
               assert lib.assertMsg (dataDir "/var/lib/auth-keys-hub" && ! (dataDir "/var/lib/auth keys")) "expected dataDir to reject whitespace";
               assert lib.assertMsg (! (dataDir "var/lib/auth-keys-hub" || dataDir "/var/lib/auth-keys-hub-%v")) "expected dataDir to reject relative paths and tmpfiles specifiers";
@@ -526,7 +529,7 @@
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             refresh-deadline = import ./nixosTests/refresh-deadline.nix {
-              inherit pkgs requiredCliArgs runCacheCheck;
+              inherit pkgs requiredCliArgs runCacheCheck cacheHeader;
               inherit (config.packages) auth-keys-hub;
             };
 
@@ -542,7 +545,7 @@
 
             # The NixOS VM test requires a Linux builder.
             nixos-integration = import ./nixosTests/auth-keys-hub.nix {
-              inherit pkgs renderTestCliFlags;
+              inherit pkgs renderTestCliFlags cacheHeader;
               inherit (config.packages) auth-keys-hub;
               nixosModule = inputs.self.nixosModules.auth-keys-hub;
             };
@@ -586,6 +589,10 @@
           # alongside that rule is unreadable and an over-long name simply fails
           # the lookup.
           ghName = "[A-Za-z0-9]+(-[A-Za-z0-9]+)*";
+
+          # Enterprise Managed Users get `<handle>_<shortcode>`; organization
+          # names never contain an underscore.
+          ghUser = "${ghName}(_[A-Za-z0-9]+)?";
 
           # Deliberately permissive: GitHub does not document team slug characters
           # precisely, a false rejection blocks a deploy, and a wrong slug merely
@@ -812,8 +819,8 @@
               users = lib.mkOption {
                 type = entryListOf {
                   name = "githubUser";
-                  pattern = "${ghName}(:${login})?";
-                  description = ''GitHub user name, optionally restricted to a single login name with :name (e.g. "alice" or "alice:developer")'';
+                  pattern = "${ghUser}(:${login})?";
+                  description = ''GitHub user name, optionally restricted to a single login name with :name (e.g. "alice", "alice:developer" or the managed user "alice_acme")'';
                 };
                 default = [];
                 description = "List of GitHub user names that are allowed to login";

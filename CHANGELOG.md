@@ -20,7 +20,16 @@
 - `github.users`, `github.teams`, `gitlab.users` and `gitlab.groups` now
   validate each entry during Nix evaluation. Rejected entries include commas,
   which would split one entry into multiple grants, and malformed names, paths
-  and login restrictions.
+  and login restrictions. `github.users` accepts Enterprise Managed User names
+  such as `mona-cat_octo`.
+
+- Cache files start with the line `# auth-keys-hub cache v1`, and a cache
+  without it is rejected like an unreadable one. Caches written by 0.1.x are
+  therefore never served: they could hold only a since-rotated fallback key or
+  the result of a partial refresh. After upgrading, each login serves the
+  configured fallback, if any, until its first refresh writes a new cache. A
+  host upgraded during an upstream outage relies on its break-glass key or the
+  fallback until upstream recovers.
 
 - `--fallback` and the modules' `fallback` option reject an empty string.
   Leave the option unset to disable the fallback key.
@@ -126,9 +135,11 @@
   username lookup. This also supports digit-only usernames. Only accounts in
   state `active` grant access. GitLab signing-only keys are excluded. The
   command accepts keys missing `usage_type` as authentication keys.
-- GitLab user key lookups follow every page. GitLab pagination requires
-  consecutive pages and agreement with the `Link` header when present. GitHub
-  accepts quoted and unquoted next relations for the same resource. Each
+- GitLab user key lookups follow every page. Both providers require
+  consecutive pages and fetch each next page by changing only `page` in the
+  original request. GitLab pagination also requires agreement with the `Link`
+  header when present. GitHub accepts quoted and unquoted next relations for
+  the same resource. Each
   pagination link requires a non-empty `rel`. Invalid pagination marks the
   refresh incomplete.
 - On HTTP 404 from a key endpoint, a GitHub body of `Not Found` or a GitLab JSON

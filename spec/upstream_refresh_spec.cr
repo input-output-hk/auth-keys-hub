@@ -36,14 +36,14 @@ def with_mock_upstream(ssh_keygen = test_ssh_keygen, &)
 end
 
 def expect_incomplete_refresh_preserves_cache(akh, *messages)
-  File.write(akh.file, "cached-key alice\n")
+  write_cache(akh.file, "cached-key alice\n")
   File.touch(akh.file, Time.utc - 2.hours)
   cached_at = File.info(akh.file).modification_time
 
   Log.capture do |logs|
     akh.refresh
 
-    File.read(akh.file).should eq "cached-key alice\n"
+    cached_keys(akh.file).should eq "cached-key alice\n"
     File.info(akh.file).modification_time.should eq cached_at
     File.exists?(akh.incomplete_refresh_marker).should be_true
     messages.each { |message| logs.check(:warn, message) }
@@ -56,12 +56,12 @@ describe "upstream refresh" do
       akh.github_teams = ["malformed"]
       akh.github_users = ["alice"]
       File.write(akh.dir / "github/alice.keys", "#{TEST_ALICE_KEY}\n")
-      File.write(akh.file, "rejected cache\n")
+      write_cache(akh.file, "rejected cache\n")
       File.chmod(akh.file, 0o666)
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_ALICE_KEY} alice\n"
+      cached_keys(akh.file).should eq "#{TEST_ALICE_KEY} alice\n"
       File.exists?(akh.incomplete_refresh_marker).should be_true
     end
   end
@@ -88,7 +88,7 @@ describe "upstream refresh" do
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
       File.exists?(akh.incomplete_refresh_marker).should be_false
     end
   end
@@ -107,7 +107,7 @@ describe "upstream refresh" do
       akh.refresh
 
       File.exists?(akh.incomplete_refresh_marker).should be_false
-      File.read(akh.file).lines.sort.should eq ["#{TEST_ALICE_KEY} 42", "#{TEST_BOB_KEY} DAVE"].sort
+      cached_keys(akh.file).lines.sort.should eq ["#{TEST_ALICE_KEY} 42", "#{TEST_BOB_KEY} DAVE"].sort
     end
   end
 
@@ -120,7 +120,7 @@ describe "upstream refresh" do
       akh.refresh
 
       File.exists?(akh.incomplete_refresh_marker).should be_false
-      File.read(akh.file).should eq "#{TEST_BOB_KEY} carol\n"
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} carol\n"
     end
   end
 
@@ -139,13 +139,13 @@ describe "upstream refresh" do
         akh.force = true
 
         akh.refresh
-        File.read(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
+        cached_keys(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
 
         File.write(account, [{username: "dave", id: 82, state: "blocked"}].to_json)
         akh.refresh
 
         File.exists?(akh.incomplete_refresh_marker).should be_false
-        File.read(akh.file).should be_empty
+        cached_keys(akh.file).should be_empty
       end
     end
   end
@@ -158,7 +158,7 @@ describe "upstream refresh" do
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} dave\n"
       File.exists?(akh.incomplete_refresh_marker).should be_false
     end
   end
@@ -183,7 +183,7 @@ describe "upstream refresh" do
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
       File.exists?(akh.incomplete_refresh_marker).should be_false
     end
   end
@@ -238,7 +238,7 @@ describe "upstream refresh" do
       File.write("#{page}.3", "[]")
       File.write("#{page}.next", "3")
 
-      expect_incomplete_refresh_preserves_cache(akh, /invalid x-next-page "3" after page 1/)
+      expect_incomplete_refresh_preserves_cache(akh, /invalid GitLab next page "3" after page 1/)
     end
   end
 
@@ -281,12 +281,12 @@ describe "upstream refresh" do
       page = akh.dir / "gitlab/82-keys.json"
       File.write(page, %({"message":"404 User Not Found"}))
       File.write("#{page}.status", "404")
-      File.write(akh.file, "old keys\n")
+      write_cache(akh.file, "old keys\n")
       akh.force = true
 
       akh.refresh
 
-      File.read(akh.file).should be_empty
+      cached_keys(akh.file).should be_empty
       File.exists?(akh.incomplete_refresh_marker).should be_false
     end
   end
@@ -335,7 +335,7 @@ describe "upstream refresh" do
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
       File.exists?(akh.incomplete_refresh_marker).should be_false
     end
   end
@@ -344,15 +344,62 @@ describe "upstream refresh" do
     with_mock_upstream do |akh|
       akh.github_users = ["alice", "bob"]
       File.write(akh.dir / "github/bob.keys", "#{TEST_BOB_KEY}\n")
-      File.write(akh.file, "alice-key alice\nold-bob-key bob\n")
+      write_cache(akh.file, "alice-key alice\nold-bob-key bob\n")
       File.touch(akh.file, Time.utc - 2.hours)
 
       Log.capture do |logs|
         akh.refresh
-        File.read(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
+        cached_keys(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
         File.exists?(akh.incomplete_refresh_marker).should be_false
         logs.check(:warn, /github user alice.*404/i)
       end
+    end
+  end
+
+  it "marks a skipped GitHub Link page incomplete" do
+    with_mock_upstream do |akh|
+      akh.github_teams = ["testorg/testteam"]
+      page = akh.dir / "github/teams-page1.json"
+      File.write(page, %([{"login":"alice"}]))
+      File.write("#{page}.3", %([{"login":"bob"}]))
+      File.write(akh.dir / "github/alice.keys", "#{TEST_ALICE_KEY}\n")
+      File.write(akh.dir / "github/bob.keys", "#{TEST_BOB_KEY}\n")
+      File.write("#{page}.link", %(</api/v3/orgs/testorg/teams/testteam/members?per_page=100&page=3>; rel="next"))
+
+      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid GitHub next page "3" after page 1/)
+    end
+  end
+
+  it "requests the next GitHub page with the original query, whatever else the Link changes" do
+    with_mock_upstream do |akh|
+      akh.github_teams = ["testorg/testteam"]
+      page = akh.dir / "github/teams-page1.json"
+      File.write(page, "[]")
+      File.write("#{page}.link", %(<?per_page=1&page=2>; rel="next"))
+      File.write("#{page}.2", %([{"login":"bob"}]))
+      File.write("#{page}.2.query", "per_page=100&page=2")
+      File.write(akh.dir / "github/bob.keys", "#{TEST_BOB_KEY}\n")
+
+      akh.refresh
+
+      cached_keys(akh.file).should eq "#{TEST_BOB_KEY} bob\n"
+      File.exists?(akh.incomplete_refresh_marker).should be_false
+    end
+  end
+
+  it "does not keep a 0.1.x cache through an incomplete refresh" do
+    with_mock_upstream do |akh|
+      akh.github_teams = ["testorg/testteam"]
+      akh.fallback_key = "new-fallback"
+      File.touch(akh.dir / "github/teams-page1.json.disconnect")
+      File.write(akh.file, "retired-fallback\n")
+
+      akh.refresh
+
+      File.exists?(akh.incomplete_refresh_marker).should be_true
+      io = IO::Memory.new
+      akh.output(io).should be_true
+      io.to_s.should eq "new-fallback\n"
     end
   end
 
@@ -364,7 +411,7 @@ describe "upstream refresh" do
       File.write("#{page}.0", "[]")
       File.write("#{page}.link", %(</api/v3/orgs/testorg/teams/testteam/members?per_page=100&page=0>; rel="next"))
 
-      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid GitHub Link page "0" after page 1/)
+      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid GitHub next page "0" after page 1/)
     end
   end
 
@@ -410,7 +457,7 @@ describe "upstream refresh" do
 
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_ALICE_KEY} dave\n"
+      cached_keys(akh.file).should eq "#{TEST_ALICE_KEY} dave\n"
       File.exists?(akh.incomplete_refresh_marker).should be_true
       akh.outdated?.should be_true
 
@@ -418,7 +465,7 @@ describe "upstream refresh" do
       akh.retry_cooldown = AuthKeysHub.parse_time_span("0s")
       akh.refresh
 
-      File.read(akh.file).should eq "#{TEST_ALICE_KEY} dave\n#{TEST_BOB_KEY} dave\n"
+      cached_keys(akh.file).should eq "#{TEST_ALICE_KEY} dave\n#{TEST_BOB_KEY} dave\n"
       File.exists?(akh.incomplete_refresh_marker).should be_false
 
       File.write(page, "[]")
@@ -426,7 +473,7 @@ describe "upstream refresh" do
       akh.force = true
       akh.refresh
 
-      File.read(akh.file).should be_empty
+      cached_keys(akh.file).should be_empty
       akh.outdated?.should be_false
     end
   end
@@ -437,7 +484,7 @@ describe "upstream refresh" do
       File.write(akh.dir / "gitlab/group-page1.json", "[]")
       File.write(akh.dir / "gitlab/group-page1.json.next", "1")
 
-      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid x-next-page "1"/)
+      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid GitLab next page "1"/)
     end
   end
 
@@ -450,7 +497,7 @@ describe "upstream refresh" do
       File.write("#{page}.2", "[]")
       File.write("#{page}.2.next", "1")
 
-      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid x-next-page "1" after page 2/)
+      expect_incomplete_refresh_preserves_cache(akh, /refresh incomplete: invalid GitLab next page "1" after page 2/)
     end
   end
 

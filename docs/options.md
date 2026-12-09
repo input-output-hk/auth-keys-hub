@@ -219,7 +219,7 @@ List of GitHub user names that are allowed to login
 
 
 *Type:*
-list of GitHub user name, optionally restricted to a single login name with :name (e\.g\. “alice” or “alice:developer”)
+list of GitHub user name, optionally restricted to a single login name with :name (e\.g\. “alice”, “alice:developer” or the managed user “alice_acme”)
 
 
 

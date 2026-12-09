@@ -33,6 +33,12 @@ struct AuthKeysHub
   # matches this exact string, so it must not be reworded casually.
   INCOMPLETE_REFRESH = "refresh incomplete"
 
+  # First line of every cache. Bump the version whenever what a cache means
+  # changes, not only its syntax: a cache without this exact line is rejected
+  # and rebuilt, never reinterpreted. 0.1.x caches had no header and could hold
+  # only the fallback key or a partial refresh. The Nix tests read the same file.
+  CACHE_HEADER = {{ read_file("#{__DIR__}/cache-header") }}
+
   struct GitlabUserKey
     include JSON::Serializable
 
@@ -622,31 +628,32 @@ struct AuthKeysHub
 
       link_header = response.headers["Link"]?
       target = link_header.try { |header| next_link(header, uri, original) }
-      case provider
-      in Provider::GitHub
-        break unless target
-        next_page = target.query_params["page"]?
-        next_number = next_page.try &.to_i32?
-        unless next_number && next_number > page
-          raise FetchError.new("invalid GitHub Link page #{next_page.inspect} after page #{page} for #{source}")
-        end
-        uri = target
-      in Provider::GitLab
-        next_page = response.headers["x-next-page"]?.presence
-        link_page = target.try { |link| link.query_params["page"]? }
-        if link_header && (link_page != next_page || (target && !link_page))
-          raise FetchError.new("GitLab pagination headers disagree after page #{page} for #{source}")
-        end
-        break unless next_page
-        next_number = next_page.to_i32?
-        unless next_number && next_number.to_i64 == page.to_i64 + 1
-          raise FetchError.new("invalid x-next-page #{next_page.inspect} after page #{page} for #{source}")
-        end
-        uri = uri.dup
-        params = uri.query_params
-        params["page"] = next_page
-        uri.query_params = params
+      link_page = target.try do |link|
+        link.query_params["page"]? || raise FetchError.new("pagination Link without a page after page #{page} for #{source}")
       end
+      next_page = case provider
+                  in Provider::GitHub
+                    link_page
+                  in Provider::GitLab
+                    header_page = response.headers["x-next-page"]?.presence
+                    if link_header && link_page != header_page
+                      raise FetchError.new("GitLab pagination headers disagree after page #{page} for #{source}")
+                    end
+                    header_page
+                  end
+      break unless next_page
+
+      # Only `page` may change between requests: a skipped page, or a Link that
+      # alters `per_page` or filters, drops members from a refresh that looks
+      # complete.
+      next_number = next_page.to_i32?
+      unless next_number && next_number.to_i64 == page.to_i64 + 1
+        raise FetchError.new("invalid #{provider} next page #{next_page.inspect} after page #{page} for #{source}")
+      end
+      uri = original.dup
+      params = uri.query_params
+      params["page"] = next_page
+      uri.query_params = params
       page = next_number
     end
   rescue ex : JSON::ParseException | JSON::SerializableError
@@ -835,6 +842,7 @@ struct AuthKeysHub
     begin
       File.delete?(tmp)
       File.open(tmp, "w", perm: 0o600) do |fd|
+        fd << CACHE_HEADER
         lines.each { |line| fd.puts(line) }
         fd.chmod(0o644)
         fd.fsync
@@ -875,6 +883,10 @@ struct AuthKeysHub
       unless info.file? && info.owner_id.in?("0", LibC.geteuid.to_s) &&
              !info.permissions.group_write? && !info.permissions.other_write?
         raise IO::Error.new("expected a regular file owned by root or the effective user with group and other writes disabled")
+      end
+      header = cache.gets(CACHE_HEADER.bytesize)
+      unless header == CACHE_HEADER
+        raise IO::Error.new("expected the first line #{CACHE_HEADER.inspect}, got #{header ? header.inspect : "an empty file"}")
       end
       yield cache, info
     ensure

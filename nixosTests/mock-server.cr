@@ -91,7 +91,9 @@ class MockServer
       end
       if File.exists?(file_path)
         host_path = "#{file_path}.host"
-        if File.file?(host_path) && host != File.read(host_path).strip
+        query_path = "#{file_path}.query"
+        if (File.file?(host_path) && host != File.read(host_path).strip) ||
+           (File.file?(query_path) && context.request.query != File.read(query_path).strip)
           context.response.status = HTTP::Status::BAD_REQUEST
           return
         end
